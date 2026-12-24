@@ -3,10 +3,11 @@ module engine/store
 import std/text
 import std/file::{File}
 import std/dir::{Dir}
+import std/file_utils::{FileUtils}
 import std/list::{List}
 import std/parallel
 import engine/bytes::{Reader, from_hex, hex?, id?, to_hex}
-import engine/disk::{replace_file}
+import engine/disk::{replace_file, share_file}
 import engine/errors::{DalError}
 import engine/journal::{Journal}
 import engine/objects::{Commit, Entry, RawObject, COMMIT, FILE, FOLDER, kind_name, object_id, parse_folder}
@@ -60,6 +61,21 @@ pub class ObjectStore
     end
     @packs = found
     found
+  end
+
+  # Brings everything to another repository without reading it. Packs are shared between the two,
+  # and either may drop its own later.
+  def share(path : String) : Nil
+    Dir.mkdir_p(path + "/packs")
+    refresh
+    packs.each do |pack|
+      name = File.basename(pack.path)
+      share_file(pack.path, "#{path}/packs/#{name}")
+      index = name[0, name.bytesize - 5] + ".index"
+      share_file("#{@path}/packs/#{index}", "#{path}/packs/#{index}")
+    end
+    # a row is written after its data, so rows read first never lack any
+    [".index", ""].each { |ending| FileUtils.cp(@path + "/recent" + ending, path + "/recent" + ending) if File.exists?(@path + "/recent" + ending) }
   end
 
   # Forgets what was loaded, for a caller that knows other processes have written.

@@ -2,6 +2,7 @@
 module engine/disk
 
 import std/file::{File}
+import std/file_utils::{FileUtils}
 import std/dir::{Dir}
 import std/random::{Random}
 import std/time::{Time}
@@ -50,6 +51,15 @@ pub def append_file(path : String, data : String) : Nil
     file.flush
     barrier(file)
   end
+end
+
+# Gives a file that never changes a second name, and copies it where the disk has no such thing.
+pub def share_file(from : String, to : String) : Nil
+  {% if flag?(:win32) %}
+    FileUtils.cp(from, to)
+  {% else %}
+    FileUtils.cp(from, to) if Std::File::LibC.link(from.to_unsafe, to.to_unsafe) != 0
+  {% end %}
 end
 
 # What a name on disk is. The type is 0 for a folder, 1 for a file, 2 for an executable one, 3 for

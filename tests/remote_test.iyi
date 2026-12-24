@@ -83,4 +83,15 @@ raise "hidden" unless answer_fetch(hub, "want #{commits[0]}\n").is_a?(DalError) 
 end
 raise "missing objects" unless answer_push(hub, PushRequest.parse("update heads/x - #{"1" * 64}\n\n").or_panic, "x").is_a?(DalError)
 raise "untouched" if hub.refs.table.or_panic["heads/x"]?
+
+# a copy shares what is packed and lives on without the repository it came from
+hub.refs.update([RefChange.new("reviews/1/1", nil, mine)], "Ada", "review 1").or_panic
+hub.objects.settle.or_panic
+hub.write_file("still in the journal")
+copy = hub.copy_to(root + "/copy").or_panic
+raise "copied refs" unless copy.refs.table.or_panic.commit == hub.refs.table.or_panic.commit && copy.refs.table.or_panic["tags/v1"]? == mine && !copy.refs.table.or_panic["reviews/1/1"]?
+raise "copied objects" unless copy.objects.ids.size == hub.objects.ids.size
+raise "copied twice" unless hub.copy_to(root + "/copy").is_a?(DalError)
+Process.run("rm", ["-rf", root + "/hub"])
+raise "copy" unless copy.check.or_panic > 50
 Process.run("rm", ["-rf", root])

@@ -57,8 +57,8 @@ end
 pub struct Look
   getter type : Int32
   getter size : Int64
-  # Last change in nanoseconds since 1970, in whole seconds where the system gives no more. On
-  # Linux it is the time no program can set, so putting an old date on a file hides nothing.
+  # Last change in nanoseconds since 1970, in whole seconds on Windows. Elsewhere it is the time
+  # no program can set, so putting an old date on a file hides nothing.
   getter time : Int64
 
   def initialize(@type : Int32, @size : Int64, @time : Int64)
@@ -68,11 +68,11 @@ end
 # Files changed at or after this moment may change again without getting a new time.
 pub def unsettled_since : Int64
   now = Time.utc
-  {% if flag?(:linux) %}
+  {% if flag?(:win32) %}
+    now.to_unix * 1000000000_i64
+  {% else %}
     # the clock behind file times moves a few milliseconds at a time
     now.to_unix * 1000000000_i64 + now.nanosecond - 20000000_i64
-  {% else %}
-    now.to_unix * 1000000000_i64
   {% end %}
 end
 
@@ -116,6 +116,21 @@ pub class Eye
              else            -1
              end
       Look.new(type, size, time)
+    {% elsif flag?(:darwin) %}
+      return nil if name.includes?("\0")
+      path = @path.empty? ? name : "#{@path}/#{name}"
+      data = uninitialized Std::File::LibC::Stat
+      if Std::File::LibC.lstat(path.to_unsafe, pointerof(data)) != 0
+        return [2, 20].includes?(Std::File::LibC.__error.value) ? nil : Look.new(-2, 0_i64, 0_i64)
+      end
+      mode = data.st_mode_nlink & 65535
+      type = case mode & 61440
+             when 16384 then 0
+             when 32768 then mode & 64 == 0 ? 1 : 2
+             when 40960 then 3
+             else            -1
+             end
+      Look.new(type, data.st_size, data.st_ctimespec.tv_sec &* 1000000000_i64 &+ data.st_ctimespec.tv_nsec)
     {% else %}
       info = File.info?(@path.empty? ? name : "#{@path}/#{name}", follow_symlinks: false)
       return nil unless info

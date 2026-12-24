@@ -44,6 +44,18 @@ full = clone(root + "/hub", root + "/full", true).or_panic
 raise "everything" unless full.objects.has?(old) && full.check.is_a?(Int32)
 raise "clone into files" unless clone(root + "/hub", root + "/two").is_a?(DalError)
 
+# only the remote a partial clone came from may leave things out
+other = clone(root + "/hub", root + "/other", true).or_panic
+other_tree = Worktree.of(other).or_panic
+["x\n", "y\n"].each do |text|
+  File.write(root + "/other/n.txt", text)
+  other_tree.commit(text).or_panic
+end
+third = clone(root + "/hub", root + "/third").or_panic
+third.config.set("remote.second", root + "/other").or_panic
+fetch(third, "second").or_panic
+raise "second remote" unless third.objects.file(third.files_of(third.resolve("second/main~").or_panic).or_panic["n.txt"].id).or_panic == "x\n"
+
 # a push from a partial clone, seen by the first one
 File.write(root + "/two/b.txt", "b\n")
 second = Worktree.of(two).or_panic.commit("from two").or_panic

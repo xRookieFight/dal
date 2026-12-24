@@ -46,7 +46,8 @@ pub def answer_fetch(repo : Repository, request : String) : String | DalError
   repo.objects.pack(ids, tip ? repo.missing(want, have)! : [] of String)
 end
 
-# One id per line. Only file contents are given, which is all a partial clone lacks.
+# One id per line, for a partial clone that needs what it left out. An id cannot be guessed, so
+# whoever names one has been shown it.
 pub def answer_objects(repo : Repository, request : String) : String | DalError
   ids = request.split('\n').reject(&.empty?)
   return DalError.new("too many objects in one request") if ids.size > 1000000
@@ -94,6 +95,11 @@ end
 
 pub def answer_push(repo : Repository, request : PushRequest, who : String) : String | DalError
   return DalError.new("nothing to push") if request.changes.empty?
+  if repo.root
+    # its files would stay behind, and the next commit there would undo the push
+    here = repo.refs.table!.head
+    return DalError.new("#{here.partition("/")[2]} is checked out there, push another branch or pull from there") if request.changes.any? { |change| change.name == here }
+  end
   admit(repo, request.pack, request.changes.compact_map(&.new))!
   force = request.options["force"]? == "yes"
   request.changes.each do |change|

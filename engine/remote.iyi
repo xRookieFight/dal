@@ -95,14 +95,16 @@ pub def fetch(repo : Repository, name : String) : Array(String) | DalError
   want = theirs.all.values.uniq.reject { |id| repo.objects.has?(id) }
   unless want.empty?
     have = table.all.values.uniq
+    # what is left out is loaded from one remote later, so the others have to send everything
+    partial = repo.config["partial"]? == name
     request = String.build do |io|
-      io << "files tip\n" if repo.config["partial"]?
+      io << "files tip\n" if partial
       want.each { |id| io << "want " << id << "\n" }
       have.each { |id| io << "have " << id << "\n" }
     end
     repo.objects.receive(remote.fetch(request)!)!
     # a partial clone knows it has gaps, so only its commits and folders are complete
-    repo.verify(want, have)! unless repo.config["partial"]?
+    repo.verify(want, have)! unless partial
   end
   changes = [] of RefChange
   lines = [] of String

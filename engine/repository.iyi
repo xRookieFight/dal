@@ -32,10 +32,47 @@ pub class Repository
   getter refs : RefStore
   getter config : Config
 
+  # Shared by everyone who has the repository open, so objects are only moved or dropped when
+  # nobody could still be about to use them. Nil in a folder that cannot be written to.
+  @busy : IyiIO? = nil
+
   def initialize(@path : String, @root : String?)
+    lock = File.open?(@path + "/busy", "a")
+    if lock.is_a?(IyiIO)
+      lock.flock_shared
+      @busy = lock
+    end
     @objects = ObjectStore.new(@path)
     @refs = RefStore.new(@path)
     @config = Config.new(@path + "/config")
+  end
+
+  def close : Nil
+    if lock = @busy
+      lock.close
+    end
+    @busy = nil
+  end
+
+  # Drops everything no ref or operation leads to and packs the rest as small as it gets. Waits
+  # until no other command is running here.
+  def gc : Int32 | DalError
+    lock = @busy || return DalError.new("this repository cannot be written to")
+    return DalError.new("cancelled") if lock.flock_exclusive.is_a?(Cancelled)
+    defer lock.flock_shared
+    @objects.refresh
+    ids = living!.select { |id| @objects.has?(id) }
+    @objects.repack(ids)!
+    ids.size
+  end
+
+  # Turns a long journal into a pack when nobody else is here, and otherwise leaves it for later.
+  def tidy : Nil | DalError
+    lock = @busy
+    return nil unless lock && @objects.crowded?
+    settled = lock.try_flock_exclusive ? @objects.settle : nil
+    lock.flock_shared
+    settled
   end
 
   def self.open(path : String) : Repository | DalError
@@ -60,7 +97,6 @@ pub class Repository
     return DalError.new("invalid branch name: #{branch}") unless valid_ref?("heads/" + branch)
     folder = bare ? path : path + "/.dal"
     return DalError.new("already a repository: #{path}") if File.exists?(folder + "/format")
-    Dir.mkdir_p(folder + "/objects")
     Dir.mkdir_p(folder + "/packs")
     File.write(folder + "/refs", RefTable.new("heads/" + branch, {} of String => String).encode)
     File.write(folder + "/format", FORMAT)
@@ -217,11 +253,13 @@ pub class Repository
 
   # The files of two commits without the folders they have in common, which are not even read.
   def split(old : String?, new : String?) : {Hash(String, Entry), Hash(String, Entry)} | DalError
+    split_folders(old ? @objects.commit(old)!.folder : nil, new ? @objects.commit(new)!.folder : nil)
+  end
+
+  def split_folders(old : String?, new : String?) : {Hash(String, Entry), Hash(String, Entry)} | DalError
     ours = {} of String => Entry
     theirs = {} of String => Entry
-    a = old ? @objects.commit(old)!.folder : nil
-    b = new ? @objects.commit(new)!.folder : nil
-    part("", a, b, ours, theirs)! unless a == b
+    part("", old, new, ours, theirs)! unless old == new
     {ours, theirs}
   end
 
@@ -292,13 +330,16 @@ pub class Repository
       found << entry.id
       roots << entry.commit.folder
     end
-    # grouped by path, so versions of one file end up next to each other in the pack
-    rows = [] of {String, String}
+    # folders first and then files, both by path, so what is read together and the versions of one
+    # file end up next to each other in the pack
+    folders = [] of {String, String}
+    files = [] of {String, String}
     if tip
-      want.each { |id| gather(@objects.commit(id)!.folder, "", seen, rows, true)! }
+      want.each { |id| gather(@objects.commit(id)!.folder, "", seen, folders, files)! }
     end
-    roots.each { |folder| gather(folder, "", seen, rows, !tip)! }
-    found.concat(rows.sorted_by { |row| row[0] }.map { |row| row[1] })
+    roots.each { |folder| gather(folder, "", seen, folders, tip ? nil : files)! }
+    [folders, files].each { |rows| found.concat(rows.sorted_by { |row| row[0] }.map { |row| row[1] }) }
+    found
   end
 
   private def mark(folder : String, seen : Set(String)) : Nil | DalError
@@ -313,14 +354,15 @@ pub class Repository
     nil
   end
 
-  private def gather(folder : String, path : String, seen : Set(String), rows : Array({String, String}), files : Bool) : Nil | DalError
+  # Without files only folders are collected.
+  private def gather(folder : String, path : String, seen : Set(String), folders : Array({String, String}), files : Array({String, String})?) : Nil | DalError
     return nil unless seen.add(folder)
-    rows << {path, folder}
+    folders << {path, folder}
     @objects.folder(folder)!.each do |entry|
       if entry.folder?
-        gather(entry.id, path + entry.name + "/", seen, rows, files)!
+        gather(entry.id, path + entry.name + "/", seen, folders, files)!
       elsif files && seen.add(entry.id)
-        rows << {path + entry.name, entry.id}
+        files << {path + entry.name, entry.id}
       end
     end
     nil

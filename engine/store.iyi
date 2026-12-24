@@ -3,21 +3,46 @@ module engine/store
 import std/text
 import std/file::{File}
 import std/dir::{Dir}
-import std/random::{Random}
-import engine/bytes::{Reader, hex?, id?, to_hex}
+import std/list::{List}
+import std/parallel
+import engine/bytes::{Reader, from_hex, hex?, id?, to_hex}
+import engine/disk::{replace_file}
 import engine/errors::{DalError}
+import engine/journal::{Journal}
 import engine/objects::{Commit, Entry, RawObject, COMMIT, FILE, FOLDER, kind_name, object_id, parse_folder}
-import engine/pack::{Pack, PackBuilder, Placed, index_of, read_stored, scan_pack, store_form}
+import engine/pack::{Loose, Pack, Placed, SEAL, index_of, open_section, pack_name, pack_of, place_of, read_stored, scan_pack, section_of, store_form, tighten}
 
-# The object database of one repository: single objects and packs.
+# A batch at least this large becomes a pack instead of going into the journal.
+LARGE = 4194304
+
+# A small pack from elsewhere goes into the journal too, unless its objects unpack to more than this.
+MOST = 67108864_i64
+
+# Objects of one group are packed on one core, up to about this many bytes.
+GROUP = 1048576
+
+# Most object contents held at once while packing.
+HELD = 268435456_i64
+
+# The object database of one repository: a journal for what is new, and packs.
 pub class ObjectStore
   @packs : Array(Pack)? = nil
+  @recent : Journal? = nil
   @commits = {} of String => Commit
   @pending : Hash(String, String)? = nil
   # Set for a clone that leaves out old file contents. Answers a pack with the ids it is given.
   property source : Proc(Array(String), String | DalError)? = nil
 
   def initialize(@path : String)
+  end
+
+  private def recent : Journal
+    known = @recent
+    unless known
+      known = Journal.new(@path + "/recent")
+      @recent = known
+    end
+    known
   end
 
   private def packs : Array(Pack)
@@ -37,35 +62,41 @@ pub class ObjectStore
     found
   end
 
-  private def file_of(id : String) : String
-    "#{@path}/objects/#{id[0, 2]}/#{id[2, 62]}"
+  # Forgets what was loaded, for a caller that knows other processes have written.
+  def refresh : Nil
+    @packs = nil
+    recent.refresh
   end
 
   def has?(id : String) : Bool
     return false unless id?(id)
+    raw = from_hex(id)
     pending = @pending
-    return true if pending && pending.has_key?(id)
-    packs.any? { |pack| !pack.find(id).nil? } || File.exists?(file_of(id))
+    return true if pending && pending.has_key?(raw)
+    recent.has?(raw) || packs.any? { |pack| !pack.find(raw).nil? }
+  end
+
+  private def look(id : String) : RawObject? | DalError
+    raw = from_hex(id)
+    packs.each do |pack|
+      if place = pack.find(raw)
+        return pack.read(place)
+      end
+    end
+    pending = @pending
+    form = (pending ? pending[raw]? : nil) || recent.read(raw)!
+    form ? read_stored(Reader.new(form)) : nil
   end
 
   def read(id : String) : RawObject | DalError
     return DalError.new("not an object id: #{id}") unless id?(id)
-    if form = @pending ? @pending.as(Hash(String, String))[id]? : nil
-      stored = read_stored(Reader.new(form))!
-      return RawObject.new(stored.kind, stored.body)
+    if found = look(id)!
+      return found
     end
-    path = file_of(id)
-    if File.exists?(path)
-      stored = read_stored(Reader.new(File.read(path)))!
-      return DalError.new("damaged object: #{id}") if stored.delta
-      return RawObject.new(stored.kind, stored.body)
-    end
-    packs.each { |pack| return pack.read(id) if pack.find(id) }
-    if @source
-      need([id])!
-      packs.each { |pack| return pack.read(id) if pack.find(id) }
-    end
-    DalError.new("object not found: #{id}")
+    # another process may have written it since the packs were listed
+    refresh
+    need([id])! if @source
+    look(id)! || DalError.new("object not found: #{id}")
   end
 
   def read(id : String, kind : Int32) : String | DalError
@@ -100,15 +131,15 @@ pub class ObjectStore
   # Takes an object the caller has already hashed and brought into its stored form.
   def put(id : String, form : String) : Nil
     return if has?(id)
+    raw = from_hex(id)
     if pending = @pending
-      pending[id] = form
+      pending[raw] = form
     else
-      save(file_of(id), form)
+      recent.append({raw => form})
     end
   end
 
-  # Holds back everything written inside the block and then writes it together, as one pack when
-  # there is much of it. Thousands of small files are what makes a large commit slow.
+  # Holds back everything written inside the block and then writes it in one go.
   def batch(& : -> T) : T forall T
     return yield if @pending
     @pending = {} of String => String
@@ -119,88 +150,101 @@ pub class ObjectStore
   private def flush : Nil
     pending = @pending
     @pending = nil
-    return unless pending
-    if pending.size <= 16
-      pending.each { |id, form| save(file_of(id), form) }
-      return
+    return if pending.nil? || pending.empty?
+    if pending.values.sum(&.bytesize) < LARGE
+      recent.append(pending)
+    else
+      build(pending)
     end
-    builder = PackBuilder.new(pending.size)
+  end
+
+  private def build(forms : Hash(String, String)) : Nil
+    data = pack_of(forms.values)
     placed = [] of Placed
-    pending.each do |id, form|
-      placed << Placed.new(id, builder.size)
-      builder.copy(form)
+    # the pack ends in its checksum and starts with a header, the forms fill what lies between
+    at = data.bytesize - SEAL
+    forms.each_value { |form| at -= form.bytesize }
+    forms.each do |raw, form|
+      placed << Placed.new(to_hex(raw), place_of(at), form.bytesize)
+      at += form.bytesize
     end
-    keep(builder.finish, placed)
+    keep(data, placed)
   end
 
   private def keep(data : String, placed : Array(Placed)) : String
-    target = "#{@path}/packs/#{to_hex(data[data.bytesize - 32, 32])}"
+    target = "#{@path}/packs/#{pack_name(data, placed)}"
     unless File.exists?(target + ".index")
-      save(target + ".pack", data)
+      replace_file(target + ".pack", data)
       # packs are found by their index, so it has to appear last
-      save(target + ".index", index_of(placed))
+      replace_file(target + ".index", index_of(placed))
       @packs = nil
     end
     target + ".pack"
   end
 
-  # Readers only ever see whole files.
-  private def save(path : String, data : String) : Nil
-    folder = File.dirname(path)
-    Dir.mkdir_p(folder) unless Dir.exists?(folder)
-    temporary = "#{folder}/tmp-#{Random::Secure.hex(8)}"
-    File.write(temporary, data)
-    File.chmod(temporary, 0o444)
-    File.rename(temporary, path)
-  end
-
-  # The smallest pack it can find, for storage.
+  # One pack of the given objects, each named once, to store or to send.
   def pack(ids : Array(String)) : String | DalError
-    builder = PackBuilder.new(ids.size)
-    ids.each { |id| builder.add(id, read(id)!) }
-    builder.finish
-  end
-
-  private def raw(id : String) : {String, String} | DalError
-    path = file_of(id)
-    return {File.read(path), ""} if File.exists?(path)
-    packs.each { |pack| return pack.raw(id) if pack.find(id) }
-    DalError.new("object not found: #{id}")
-  end
-
-  # A pack for the network. Every object and pack already holds the stored form, so this copies
-  # bytes and compresses nothing.
-  def bundle(ids : Array(String)) : String | DalError
-    wanted = Set(String).new
-    ids.each { |id| wanted.add(id) }
-    builder = PackBuilder.new(wanted.size)
-    sent = Set(String).new
-    wanted.each do |id|
-      # a delta goes after its base, so the chain is walked down first
-      chain = [] of {String, String}
-      while !sent.includes?(id)
-        bytes, base = raw(id)!
-        if !base.empty? && !wanted.includes?(base)
-          object = read(id)!
-          bytes = store_form(object.kind, object.data)
-          base = ""
+    sections = [] of String
+    rest = copy_blocks(ids, sections)!
+    from = 0
+    while from < rest.size
+      groups = [] of List(Loose)
+      load = 0_i64
+      while from < rest.size && load < HELD
+        group = [] of Loose
+        size = 0
+        while from < rest.size && size < GROUP
+          object = read(rest[from])!
+          group << Loose.new(rest[from], object.kind, object.data)
+          size += object.data.bytesize
+          from += 1
         end
-        chain << {id, bytes}
-        break if base.empty?
-        id = base
+        load += size
+        groups << List.new(group)
       end
-      while link = chain.pop?
-        builder.copy(link[1])
-        sent.add(link[0])
+      groups.map_parallel(1) { |group| tighten(group) }.each { |made| sections.concat(made) }
+    end
+    pack_of(sections)
+  end
+
+  # Takes over the blocks that hold nothing but wanted objects as they are, and answers the ids
+  # that still have to be packed.
+  private def copy_blocks(ids : Array(String), sections : Array(String)) : Array(String) | DalError
+    done = Set(String).new
+    packs.each do |pack|
+      blocks = {} of Int64 => Array(String)
+      ids.each do |id|
+        place = done.includes?(id) ? nil : pack.find(from_hex(id))
+        next unless place
+        at = section_of(place)
+        list = blocks[at]?
+        unless list
+          list = [] of String
+          blocks[at] = list
+        end
+        list << id
+      end
+      blocks.each do |at, list|
+        next unless pack.block?(at) && pack.neighbours(at) == list.size
+        sections << pack.section(at)!
+        list.each { |id| done.add(id) }
       end
     end
-    builder.finish
+    ids.reject { |id| done.includes?(id) }
   end
 
   # Checks an incoming pack, keeps it and answers the ids it brought.
   def receive(data : String, max_objects : Int64 = 5000000_i64) : Array(String) | DalError
     placed = scan_pack(data, max_objects)!
-    keep(data, placed) unless placed.empty?
+    if data.bytesize < LARGE && placed.sum { |one| one.size.to_i64 } < MOST
+      forms = {} of String => String
+      placed.map { |one| section_of(one.place) }.uniq.each do |at|
+        open_section(data, at.to_i32)!.each { |one| forms[from_hex(one.id)] = store_form(one.kind, one.data) unless has?(one.id) }
+      end
+      recent.append(forms) unless forms.empty?
+    else
+      keep(data, placed)
+    end
     placed.map(&.id)
   end
 
@@ -216,41 +260,50 @@ pub class ObjectStore
 
   def matches(prefix : String) : Array(String)
     return [] of String unless hex?(prefix) && prefix.bytesize >= 4 && prefix.bytesize <= 64
-    found = singles.select { |id| id.starts_with?(prefix) }
+    found = recent.ids.map { |raw| to_hex(raw) }.select { |id| id.starts_with?(prefix) }
     packs.each { |pack| found.concat(pack.matches(prefix)) }
     found.uniq
   end
 
-  private def singles : Array(String)
-    found = [] of String
-    root = @path + "/objects"
-    return found unless Dir.exists?(root)
-    Dir.children(root).each do |folder|
-      Dir.children("#{root}/#{folder}").each { |name| found << folder + name if name.bytesize == 62 }
-    end
-    found
-  end
-
   def ids : Array(String)
-    found = singles
+    found = recent.ids.map { |raw| to_hex(raw) }
     packs.each { |pack| pack.count.times { |i| found << pack.id_at(i) } }
     found.uniq
   end
 
-  # Moves the given objects into one pack and drops everything else.
-  def repack(keep : Array(String)) : Nil | DalError
+  # Whether the journal has grown enough to be worth turning into a pack.
+  def crowded? : Bool
+    recent.ids.size > 20000 || recent.size > 67108864_i64
+  end
+
+  # Turns the journal into a pack without compressing anything again. Nobody else may have the
+  # repository open.
+  def settle : Nil | DalError
+    recent.refresh
+    forms = {} of String => String
+    recent.ids.each do |raw|
+      if form = recent.read(raw)!
+        forms[raw] = form
+      end
+    end
+    build(forms) unless forms.empty?
+    recent.clear
+    nil
+  end
+
+  # Moves the given objects into one pack and drops everything else. Nobody else may have the
+  # repository open.
+  def repack(ids : Array(String)) : Nil | DalError
     old = packs.map(&.path)
-    single = singles
-    data = pack(keep)!
+    data = pack(ids)!
     # packing checks nothing it read, so the new pack is checked before the old ones go
-    receive(data)!
-    current = "#{@path}/packs/#{to_hex(data[data.bytesize - 32, 32])}.pack"
+    current = keep(data, scan_pack(data, ids.size.to_i64)!)
     old.each do |path|
-      next if path == current && !keep.empty?
+      next if path == current
       File.delete(path[0, path.bytesize - 5] + ".index")
       File.delete(path)
     end
-    single.each { |id| File.delete(file_of(id)) }
+    recent.clear
     @packs = nil
     nil
   end

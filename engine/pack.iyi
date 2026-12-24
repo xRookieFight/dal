@@ -2,10 +2,13 @@ module engine/pack
 
 import std/text
 import std/file::{File}
-import std/digest::{SHA256}
+import std/digest::{SHA256, XXH64}
+import std/list::{List}
+import std/parallel
 import std/zstd::{Zstd, ZstdReader, ZstdError}
 import engine/bytes::{Reader, fixed, from_hex, read_fixed, to_hex, varint, write_varint}
 import engine/delta::{DeltaIndex, apply_delta}
+import engine/disk::{Mapped}
 import engine/errors::{DalError}
 import engine/objects::{RawObject, object_id}
 import engine/squeeze::{expand_squeezed, squeeze}
@@ -13,47 +16,56 @@ import engine/squeeze::{expand_squeezed, squeeze}
 # Largest object the engine will unpack, 512 MiB.
 pub MAX_OBJECT = 536870912_i64
 
-COMPRESSED = 16
-DELTA      = 32
-SQUEEZED   = 64
+COMPRESSED =  16
+DELTA      =  32
+SQUEEZED   =  64
+BLOCK      = 128
 MAGIC      = "DALPACK1"
 INDEX      = "DALINDX1"
 IDS        = 8 + 256 * 4
+
+# Bytes of the checksum at the end of a sealed file.
+pub SEAL = 8
+
+# A block takes no new object past this size, unless that object is a delta of one inside it.
+FULL = 262144
+
+# Limits of a block, compressed bodies aside: its own size, and all its objects unpacked.
+MAX_BLOCK    =      8388608
+MAX_UNPACKED = 67108864_i64
 
 # How many earlier objects each one is tried against, and how long a chain may grow.
 WINDOW    =       8
 DEPTH     =      40
 MAX_DELTA = 4194304
 
-MAX_LOADED = 536870912_i64
+# Opened blocks a pack keeps around, in bytes.
+MAX_CACHED = 33554432
 
-pub struct Stored
-  getter kind : Int32
-  getter delta : Bool
-  getter base : String
-  getter body : String
+# Most unpacked bytes held at once while a pack is checked, unless one object alone is larger.
+MAX_HELD = 268435456_i64
 
-  def initialize(@kind : Int32, @delta : Bool, @base : String, @body : String)
-  end
+def write_head(io : String::Builder, tag : Int32, size : Int32, count : Int32) : Nil
+  io.write_byte(tag.to_u8)
+  write_varint(io, size.to_i64)
+  write_varint(io, count.to_i64)
 end
 
-# With tight the body goes through zstd, which is slow to start and pays off when packing for good.
-pub def store_form(kind : Int32, body : String, base : String = "", tight : Bool = false) : String
+# With tight the body goes through zstd, which is slow to start and only worth it for a large one.
+pub def store_form(kind : Int32, body : String, tight : Bool = false) : String
   packed = squeeze(body)
   how = packed.empty? ? 0 : SQUEEZED
   packed = body if how == 0
-  if tight && body.bytesize >= 48
+  if tight
     tried = Zstd.compress(body)
     if tried.bytesize < packed.bytesize
       packed = tried
       how = COMPRESSED
     end
   end
-  String.build(packed.bytesize + 48) do |io|
-    io.write_byte((kind | how | (base.empty? ? 0 : DELTA)).to_u8)
-    write_varint(io, body.bytesize.to_i64)
-    write_varint(io, packed.bytesize.to_i64)
-    io << from_hex(base) << packed
+  String.build(packed.bytesize + 16) do |io|
+    write_head(io, kind | how, body.bytesize, packed.bytesize)
+    io << packed
   end
 end
 
@@ -69,7 +81,7 @@ def expand(data : String, size : Int64) : String | DalError
       data
     end
   end
-  output = String::Builder.new(size.to_i32)
+  output = String::Builder.new
   loop do
     piece = reader.read(1048576)
     return DalError.new("corrupt object: #{piece.message}") if piece.is_a?(ZstdError)
@@ -80,70 +92,135 @@ def expand(data : String, size : Int64) : String | DalError
   output.to_s
 end
 
-pub def read_stored(reader : Reader) : Stored | DalError
-  tag = reader.byte!
-  kind = tag & 15
-  return DalError.new("unknown object kind") if kind < 1 || kind > 3 || tag > 127 || tag & 80 == 80
-  size = reader.varint!
-  count = reader.varint!
-  return DalError.new("object is larger than the limit") if size > MAX_OBJECT
-  base = tag & DELTA == 0 ? "" : reader.id!
-  body = reader.bytes(count)!
-  body = expand(body, size)! unless tag & COMPRESSED == 0
-  body = expand_squeezed(body, size.to_i32)! unless tag & SQUEEZED == 0
-  return DalError.new("object has the wrong size") unless body.bytesize.to_i64 == size
-  Stored.new(kind, !base.empty?, base, body)
+# What a section of a pack says about itself before its body. A section is one object or a block.
+struct Head
+  getter tag : Int32
+  getter size : Int64
+  getter count : Int64
+
+  def initialize(@tag : Int32, @size : Int64, @count : Int64)
+  end
+
+  def block? : Bool
+    @tag == BLOCK
+  end
+
+  def kind : Int32
+    @tag & 15
+  end
 end
 
-class Candidate
+def read_head(reader : Reader) : Head | DalError
+  tag = reader.byte!
+  known = tag == BLOCK || (tag & 15 > 0 && tag & 15 < 4 && [0, COMPRESSED, SQUEEZED].includes?(tag & 240))
+  return DalError.new("unknown object kind") unless known
+  size = reader.varint!
+  return DalError.new("object is larger than the limit") if size > (tag == BLOCK ? MAX_BLOCK.to_i64 : MAX_OBJECT)
+  Head.new(tag, size, reader.varint!)
+end
+
+def read_body(reader : Reader, head : Head) : String | DalError
+  body = reader.bytes(head.count)!
+  body = expand(body, head.size)! if head.block? || head.tag & COMPRESSED != 0
+  body = expand_squeezed(body, head.size.to_i32)! unless head.tag & SQUEEZED == 0
+  return DalError.new("object has the wrong size") unless body.bytesize.to_i64 == head.size
+  body
+end
+
+# Reads one object stored on its own.
+pub def read_stored(reader : Reader) : RawObject | DalError
+  head = read_head(reader)!
+  return DalError.new("a block is not an object") if head.block?
+  RawObject.new(head.kind, read_body(reader, head)!)
+end
+
+# An object inside a block: whole, or a delta whose base starts at an earlier place of the block.
+struct Inner
+  getter kind : Int32
+  # Below zero for a whole object.
+  getter base : Int32
+  getter body : String
+
+  def initialize(@kind : Int32, @base : Int32, @body : String)
+  end
+end
+
+def read_inner(reader : Reader) : Inner | DalError
+  at = reader.at
+  tag = reader.byte!
+  kind = tag & 15
+  return DalError.new("unknown object kind") if kind < 1 || kind > 3 || tag & 240 & ~DELTA != 0
+  base = -1
+  if tag & DELTA != 0
+    back = reader.varint!
+    return DalError.new("a delta has to come after its base") if back < 1 || back > at.to_i64
+    base = at - back.to_i32
+  end
+  Inner.new(kind, base, reader.bytes(reader.varint!)!)
+end
+
+pub struct Loose
   getter id : String
   getter kind : Int32
   getter data : String
+
+  def initialize(@id : String, @kind : Int32, @data : String)
+  end
+end
+
+class Candidate
+  getter object : Loose
+  getter at : Int32
   getter depth : Int32
   @index : DeltaIndex? = nil
 
-  def initialize(@id : String, @kind : Int32, @data : String, @depth : Int32)
+  def initialize(@object : Loose, @at : Int32, @depth : Int32)
   end
 
   def index : DeltaIndex
     known = @index
     unless known
-      known = DeltaIndex.new(@data)
+      known = DeltaIndex.new(@object.data)
       @index = known
     end
     known
   end
 end
 
-# Builds a pack one object at a time. Neighbours of one kind are tried as delta bases, so callers
-# should add versions of the same path one after another.
-pub class PackBuilder
-  @io = String::Builder.new
-  @window = [] of Candidate
-
-  def initialize(count : Int32)
-    @io << MAGIC << varint(count.to_i64)
+def close_block(block : String) : String
+  packed = Zstd.compress(block)
+  String.build(packed.bytesize + 16) do |io|
+    write_head(io, BLOCK, block.bytesize, packed.bytesize)
+    io << packed
   end
+end
 
-  # Where the next object will start.
-  def size : Int32
-    @io.bytesize
-  end
-
-  # Takes a stored form as it is, which costs a copy and nothing else.
-  def copy(bytes : String) : Nil
-    @io << bytes
-  end
-
-  def add(id : String, object : RawObject) : Nil
+# Packs objects as small as they get. Neighbours are compressed together and tried as delta
+# bases, so versions of the same path should come one after another.
+pub def tighten(objects : List(Loose)) : Array(String)
+  sections = [] of String
+  window = [] of Candidate
+  block = String::Builder.new
+  unpacked = 0_i64
+  objects.each do |object|
+    size = object.data.bytesize
+    if size > MAX_DELTA
+      sections << store_form(object.kind, object.data, tight: true)
+      next
+    end
+    if unpacked + size > MAX_UNPACKED || block.bytesize + size + 64 > MAX_BLOCK
+      sections << close_block(block.to_s)
+      block = String::Builder.new
+      window.clear
+      unpacked = 0_i64
+    end
     best = nil.as(String?)
     base = nil.as(Candidate?)
-    size = object.data.bytesize
-    small = size >= 64 && size <= MAX_DELTA
-    if small
+    if size >= 64
       limit = size // 2
-      @window.reverse_each do |candidate|
-        next if candidate.kind != object.kind || candidate.depth >= DEPTH || candidate.data.bytesize < size // 4
+      window.reverse_each do |candidate|
+        other = candidate.object
+        next if other.kind != object.kind || candidate.depth >= DEPTH || other.data.bytesize < size // 4
         if delta = candidate.index.encode(object.data, limit)
           best = delta
           base = candidate
@@ -151,129 +228,216 @@ pub class PackBuilder
         end
       end
     end
+    if best.nil? && block.bytesize >= FULL
+      sections << close_block(block.to_s)
+      block = String::Builder.new
+      window.clear
+      unpacked = 0_i64
+    end
+    at = block.bytesize
     depth = 0
     if best && base
-      @io << store_form(object.kind, best, base.id, tight: true)
+      block.write_byte((object.kind | DELTA).to_u8)
+      write_varint(block, (at - base.at).to_i64)
       depth = base.depth + 1
     else
-      @io << store_form(object.kind, object.data, tight: true)
+      block.write_byte(object.kind.to_u8)
+      best = object.data
     end
-    return unless small
-    @window << Candidate.new(id, object.kind, object.data, depth)
-    @window.shift if @window.size > WINDOW
+    write_varint(block, best.bytesize.to_i64)
+    block << best
+    unpacked += size
+    window << Candidate.new(object, at, depth)
+    window.shift if window.size > WINDOW
   end
-
-  def finish : String
-    body = @io.to_s
-    body + from_hex(SHA256.hexdigest(body))
-  end
+  sections << close_block(block.to_s) if block.bytesize > 0
+  sections
 end
 
+def seal(body : String) : String
+  sum = XXH64.checksum(body)
+  fixed(sum.unsafe_shr(32).to_i64, 4) + fixed((sum & 4294967295_u64).to_i64, 4)
+end
+
+pub def sealed(body : String) : String
+  body + seal(body)
+end
+
+pub def sealed?(data : String) : Bool
+  stop = data.bytesize - SEAL
+  stop >= 0 && seal(data[0, stop]) == data[stop, SEAL]
+end
+
+pub def pack_of(sections : Array(String)) : String
+  io = String::Builder.new
+  io << MAGIC << varint(sections.size.to_i64)
+  sections.each { |section| io << section }
+  sealed(io.to_s)
+end
+
+# Where an object is: the start of its section times 2^24, plus one more than its place in the
+# block if the section is one.
 pub struct Placed
   getter id : String
-  getter offset : Int32
+  getter place : Int64
+  getter size : Int32
 
-  def initialize(@id : String, @offset : Int32)
+  def initialize(@id : String, @place : Int64, @size : Int32)
   end
 end
 
-# Unpacks everything in an incoming pack to learn and check the ids it holds.
+pub def section_of(place : Int64) : Int64
+  place >> 24
+end
+
+pub def place_of(section : Int32) : Int64
+  section.to_i64 << 24
+end
+
+# A name that depends on what a pack holds and on how it holds it.
+pub def pack_name(data : String, placed : Array(Placed)) : String
+  hash = SHA256.new
+  placed.each { |one| hash.update(one.id) }
+  hash.update(data[data.bytesize - SEAL, SEAL]).hexfinal
+end
+
+# Unpacks everything in an incoming pack to learn and check the ids it holds. A section needs
+# nothing outside itself, so every core takes its own.
 pub def scan_pack(data : String, max_objects : Int64) : Array(Placed) | DalError
-  stop = data.bytesize - 32
+  stop = data.bytesize - SEAL
   return DalError.new("not a pack") unless stop > MAGIC.bytesize && data[0, 8] == MAGIC
-  return DalError.new("pack checksum mismatch") unless SHA256.hexdigest(data[0, stop]) == to_hex(data[stop, 32])
+  return DalError.new("pack checksum mismatch") unless sealed?(data)
   reader = Reader.new(data, 8)
   count = reader.varint!
   return DalError.new("pack has too many objects") if count > max_objects
   placed = [] of Placed
-  offsets = {} of String => Int32
-  cache = {} of String => RawObject
-  held = 0_i64
+  batch = [] of Int32
+  load = 0_i64
   count.to_i32.times do
-    offset = reader.at
-    return DalError.new("truncated pack") if offset >= stop
-    stored = read_stored(reader)!
-    object = RawObject.new(stored.kind, stored.body)
-    if stored.delta
-      known = cache[stored.base]?
-      unless known
-        from = offsets[stored.base]? || return DalError.new("pack delta has no earlier base")
-        known = unpack(data, from) { |id| offsets[id]? }!
-      end
-      return DalError.new("pack delta changes the object kind") unless known.kind == stored.kind
-      object = RawObject.new(stored.kind, apply_delta(known.data, stored.body, MAX_OBJECT)!)
+    at = reader.at
+    return DalError.new("truncated pack") if at >= stop
+    head = read_head(reader)!
+    reader.skip(head.count)!
+    if load + head.size > MAX_HELD
+      check(data, batch, placed, max_objects)!
+      batch.clear
+      load = 0_i64
     end
-    id = object_id(object.kind, object.data)
-    return DalError.new("object appears twice in pack") if offsets.has_key?(id)
-    placed << Placed.new(id, offset)
-    offsets[id] = offset
-    if held > 67108864_i64
-      cache.clear
-      held = 0_i64
-    end
-    cache[id] = object
-    held += object.data.bytesize
+    batch << at
+    load += head.size
   end
   return DalError.new("trailing data in pack") unless reader.at == stop
+  check(data, batch, placed, max_objects)!
+  seen = Set(String).new
+  placed.each { |one| return DalError.new("object appears twice in pack") unless seen.add(one.id) }
   placed
 end
 
-# Rebuilds one object, asking the block where each delta base starts.
-def unpack(data : String, offset : Int32, & : String -> Int32?) : RawObject | DalError
-  deltas = [] of String
-  stored = read_stored(Reader.new(data, offset))!
-  while stored.delta
-    deltas << stored.body
-    return DalError.new("delta chain is too long") if deltas.size > 1000
-    from = yield stored.base
-    return DalError.new("pack delta has no base") unless from
-    stored = read_stored(Reader.new(data, from))!
+def check(data : String, sections : Array(Int32), placed : Array(Placed), max_objects : Int64) : Nil | DalError
+  sections.map_parallel { |at| check_section(data, at) }.each do |found|
+    return found if found.is_a?(DalError)
+    placed.concat(found)
+    return DalError.new("pack has too many objects") if placed.size.to_i64 > max_objects
   end
-  body = stored.body
-  while delta = deltas.pop?
-    body = apply_delta(body, delta, MAX_OBJECT)!
+  nil
+end
+
+pub struct Opened
+  getter id : String
+  getter place : Int64
+  getter kind : Int32
+  getter data : String
+
+  def initialize(@id : String, @place : Int64, @kind : Int32, @data : String)
   end
-  RawObject.new(stored.kind, body)
+end
+
+def check_section(data : String, at : Int32) : Array(Placed) | DalError
+  open_section(data, at)!.map { |one| Placed.new(one.id, one.place, one.data.bytesize) }
+end
+
+# Every object of a section, with the id worked out from its contents.
+pub def open_section(data : String, at : Int32) : Array(Opened) | DalError
+  reader = Reader.new(data, at)
+  head = read_head(reader)!
+  body = read_body(reader, head)!
+  return [Opened.new(object_id(head.kind, body), place_of(at), head.kind, body)] unless head.block?
+  found = [] of Opened
+  objects = {} of Int32 => RawObject
+  inside = Reader.new(body)
+  total = 0_i64
+  until inside.done?
+    start = inside.at
+    inner = read_inner(inside)!
+    text = inner.body
+    if inner.base >= 0
+      base = objects[inner.base]? || return DalError.new("pack delta has no base")
+      return DalError.new("pack delta changes the object kind") unless base.kind == inner.kind
+      text = apply_delta(base.data, text, MAX_UNPACKED)!
+    end
+    total += text.bytesize
+    return DalError.new("a block unpacks to more than the limit") if total > MAX_UNPACKED
+    objects[start] = RawObject.new(inner.kind, text)
+    found << Opened.new(object_id(inner.kind, text), place_of(at) + start + 1, inner.kind, text)
+  end
+  found
 end
 
 pub def index_of(placed : Array(Placed)) : String
   ordered = placed.sorted_by(&.id)
   counts = Array(Int64).new(256, 0_i64)
-  ordered.each { |one| counts[from_hex(one.id[0, 2]).byte_at(0).to_i32] += 1_i64 }
-  io = String::Builder.new(IDS + placed.size * 40 + 32)
+  io = String::Builder.new(IDS + placed.size * 40 + SEAL)
+  ids = String::Builder.new(placed.size * 32)
+  ordered.each do |one|
+    raw = from_hex(one.id)
+    counts[raw.byte_at(0).to_i32] += 1_i64
+    ids << raw
+  end
   io << INDEX
   total = 0_i64
   counts.each do |count|
     total += count
     io << fixed(total, 4)
   end
-  ordered.each { |one| io << from_hex(one.id) }
-  ordered.each { |one| io << fixed(one.offset.to_i64, 8) }
-  body = io.to_s
-  body + from_hex(SHA256.hexdigest(body))
+  io << ids.to_s
+  ordered.each { |one| io << fixed(one.place, 8) }
+  sealed(io.to_s)
 end
 
-# A pack on disk. The index stays in memory and objects are read by range.
+# A pack on disk. Raw ids go in and hex ids come out.
 pub class Pack
   getter path : String
   getter count : Int32
-  @data : String? = nil
-  @reads = 0
+  @data : Mapped
+  # Opened blocks by where they start.
+  @blocks = {} of Int64 => String
+  @held = 0
+  @counts : Hash(Int64, Int32)? = nil
 
   def initialize(@path : String, @index : String, @count : Int32)
-    @size = File.size(@path)
+    @size = File.size(@path).to_i64
+    @data = Mapped.new(@path)
   end
 
   def self.open(path : String) : Pack | DalError
     index = File.read(path[0, path.bytesize - 5] + ".index")
-    return DalError.new("damaged pack index: #{path}") unless index.bytesize >= IDS + 32 && index[0, 8] == INDEX
+    return DalError.new("damaged pack index: #{path}") unless index.bytesize >= IDS + SEAL && index[0, 8] == INDEX && sealed?(index)
     count = read_fixed(index, IDS - 4, 4)
-    return DalError.new("damaged pack index: #{path}") unless index.bytesize.to_i64 == IDS + count * 40 + 32
+    return DalError.new("damaged pack index: #{path}") unless index.bytesize.to_i64 == IDS + count * 40 + SEAL
     Pack.new(path, index, count.to_i32)
+  end
+
+  def close : Nil
+    @data.close
+    @blocks.clear
   end
 
   def id_at(i : Int32) : String
     to_hex(@index[IDS + i * 32, 32])
+  end
+
+  private def place_at(i : Int32) : Int64
+    read_fixed(@index, IDS + @count * 32 + i * 8, 8)
   end
 
   private def order(i : Int32, raw : String) : Int32
@@ -302,10 +466,10 @@ pub class Pack
     low
   end
 
-  def find(id : String) : Int64?
-    raw = from_hex(id)
+  # The place of an object, for read.
+  def find(raw : String) : Int64?
     i = lower(raw)
-    i < @count && order(i, raw) == 0 ? read_fixed(@index, IDS + @count * 32 + i * 8, 8) : nil
+    i < @count && order(i, raw) == 0 ? place_at(i) : nil
   end
 
   def matches(prefix : String) : Array(String)
@@ -320,61 +484,64 @@ pub class Pack
     found
   end
 
-  # A few reads go to the file by range. A caller that keeps reading gets the whole pack in memory.
-  private def range(offset : Int64, count : Int64) : String
-    if data = @data
-      return data[offset.to_i32, count.to_i32]
+  # How many objects share a section.
+  def neighbours(section : Int64) : Int32
+    counts = @counts
+    unless counts
+      counts = {} of Int64 => Int32
+      @count.times do |i|
+        key = section_of(place_at(i))
+        counts[key] = (counts[key]? || 0) + 1
+      end
+      @counts = counts
     end
-    @reads += 1
-    if @reads > 16 && @size <= MAX_LOADED
-      data = File.read(@path)
-      @data = data
-      return data[offset.to_i32, count.to_i32]
+    counts[section]? || 0
+  end
+
+  # A whole section as it is in the file.
+  def section(at : Int64) : String | DalError
+    # a tag and two varints fit in 24 bytes
+    left = @size - at
+    reader = Reader.new(@data.read(at, left < 24 ? left : 24_i64)!)
+    head = read_head(reader)!
+    @data.read(at, reader.at + head.count)
+  end
+
+  def block?(at : Int64) : Bool
+    first = @data.read(at, 1_i64)
+    first.is_a?(String) && first.byte_at(0).to_i32 == BLOCK
+  end
+
+  private def block(at : Int64) : String | DalError
+    if held = @blocks[at]?
+      return held
     end
-    file = File.open(@path, "r", 64)
-    defer file.close
-    file.seek(offset)
-    file.read_bytes(count.to_i32)
+    reader = Reader.new(section(at)!)
+    body = read_body(reader, read_head(reader)!)!
+    if @held + body.bytesize > MAX_CACHED
+      @blocks.clear
+      @held = 0
+    end
+    @blocks[at] = body
+    @held += body.bytesize
+    body
   end
 
-  private def bytes_at(offset : Int64) : String | DalError
-    # the longest header is a tag, two varints and a base id
-    guess = @size - offset < 4096 ? @size - offset : 4096_i64
-    piece = range(offset, guess)
-    head = Reader.new(piece)
-    tag = head.byte!
-    head.varint!
-    count = head.varint!
-    total = head.at + (tag & DELTA == 0 ? 0 : 32) + count
-    return DalError.new("damaged pack: #{@path}") if offset + total > @size
-    total <= guess ? piece[0, total.to_i32] : range(offset, total)
-  end
-
-  # The stored form as it is in the pack, with the base it needs or an empty string.
-  def raw(id : String) : {String, String} | DalError
-    offset = find(id) || return DalError.new("object not found: #{id}")
-    bytes = bytes_at(offset)!
-    head = Reader.new(bytes)
-    tag = head.byte!
-    head.varint!
-    head.varint!
-    {bytes, tag & DELTA == 0 ? "" : head.id!}
-  end
-
-  def read(id : String) : RawObject | DalError
-    offset = find(id) || return DalError.new("object not found: #{id}")
+  def read(place : Int64) : RawObject | DalError
+    at = section_of(place)
+    start = (place & 16777215_i64).to_i32 - 1
+    return read_stored(Reader.new(section(at)!)) if start < 0
+    body = block(at)!
     deltas = [] of String
-    stored = read_stored(Reader.new(bytes_at(offset)!))!
-    while stored.delta
-      deltas << stored.body
-      return DalError.new("delta chain is too long") if deltas.size > 1000
-      offset = find(stored.base) || return DalError.new("damaged pack: #{@path}")
-      stored = read_stored(Reader.new(bytes_at(offset)!))!
+    inner = read_inner(Reader.new(body, start))!
+    while inner.base >= 0
+      deltas << inner.body
+      inner = read_inner(Reader.new(body, inner.base))!
     end
-    body = stored.body
+    text = inner.body
     while delta = deltas.pop?
-      body = apply_delta(body, delta, MAX_OBJECT)!
+      text = apply_delta(text, delta, MAX_OBJECT)!
     end
-    RawObject.new(stored.kind, body)
+    RawObject.new(inner.kind, text)
   end
 end

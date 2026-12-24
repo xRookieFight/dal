@@ -1,3 +1,4 @@
+@[Unsafe("ids are turned to hex and back through raw pointers, both sizes come from the text itself")]
 module engine/bytes
 
 import std/text
@@ -19,11 +20,16 @@ pub def id?(text : String) : Bool
 end
 
 pub def to_hex(data : String) : String
-  String.build(data.bytesize * 2) do |io|
-    data.bytesize.times do |i|
-      b = data.byte_at(i).to_i32
-      io.write_byte(HEX.byte_at(b >> 4))
-      io.write_byte(HEX.byte_at(b & 15))
+  count = data.bytesize
+  source = data.to_unsafe
+  digits = HEX.to_unsafe
+  String.new(count * 2) do |target|
+    i = 0
+    while i < count
+      b = source[i].to_i32
+      target[i * 2] = digits[b >> 4]
+      target[i * 2 + 1] = digits[b & 15]
+      i += 1
     end
   end
 end
@@ -34,11 +40,13 @@ end
 
 # The caller has checked that text is lowercase hex of even length.
 pub def from_hex(text : String) : String
-  String.build(text.bytesize // 2) do |io|
+  count = text.bytesize // 2
+  source = text.to_unsafe
+  String.new(count) do |target|
     i = 0
-    while i + 1 < text.bytesize
-      io.write_byte((nibble(text.byte_at(i)) * 16 + nibble(text.byte_at(i + 1))).to_u8)
-      i += 2
+    while i < count
+      target[i] = ((nibble(source[i * 2]) << 4 | nibble(source[i * 2 + 1])) & 255).to_u8
+      i += 1
     end
   end
 end
@@ -114,6 +122,12 @@ pub class Reader
     return DalError.new("unexpected end of data") if count > left.to_i64
     @at += count.to_i32
     @data[@at - count.to_i32, count.to_i32]
+  end
+
+  def skip(count : Int64) : Nil | DalError
+    return DalError.new("unexpected end of data") if count > left.to_i64
+    @at += count.to_i32
+    nil
   end
 
   def text : String | DalError

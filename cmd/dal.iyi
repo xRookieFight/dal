@@ -234,8 +234,8 @@ def diff(repo : Repository, tree : Worktree, args : Arguments) : Nil
     return
   end
   fail("give at most two revisions") if args.words.size > 2
-  old = args.words.empty? ? must(tree.head_files) : must(repo.files_of(must(repo.resolve(args.words[0]))))
-  changes = compare_files(old, must(tree.files(old))).select { |change| wanted.call(change.path) }
+  from = args.words.empty? ? must(repo.refs.table).commit : must(repo.resolve(args.words[0]))
+  changes = must(tree.changes_from(from)).select { |change| wanted.call(change.path) }
   must(repo.objects.need(changes.compact_map(&.old).map(&.id)))
   changes.each { |change| show_diff(must(tree.diff(change))) }
 end
@@ -414,10 +414,7 @@ def run(command : String, rest : Array(String)) : Nil
   when "push"   then send(repo, args)
   when "review" then review(repo, args)
   when "check"  then puts "#{must(repo.check)} objects are fine"
-  when "gc"
-    keep = must(repo.living).select { |id| repo.objects.has?(id) }
-    must(repo.objects.repack(keep))
-    puts "Packed #{keep.size} objects"
+  when "gc"     then puts "Packed #{must(repo.gc)} objects"
   when "operations"
     repo.refs.operations.each { |operation| puts "#{Time.unix(operation.time).to_local.to_s("%Y-%m-%d %H:%M")}  #{operation.what}" }
   else
@@ -453,6 +450,7 @@ def run(command : String, rest : Array(String)) : Nil
       fail("unknown command #{command}, see dal help")
     end
   end
+  must(repo.tidy)
 end
 
 args = Program.args

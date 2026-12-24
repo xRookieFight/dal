@@ -98,6 +98,13 @@ pub def merge_files(repo : Repository, base : Hash(String, Entry), ours : Hash(S
   conflicts = [] of String
   paths = Set(String).new
   [base, ours, theirs].each { |set| set.each_key { |path| paths.add(path) } }
+  # a partial clone gets everything it lacks in one round trip
+  wanted = [] of String
+  paths.each do |path|
+    both = [base[path]?, ours[path]?, theirs[path]?].compact_map { |entry| entry ? entry.id : nil }
+    wanted.concat(both) if both.uniq.size == 3 || (base[path]?.nil? && both.uniq.size == 2)
+  end
+  repo.objects.need(wanted)!
   paths.to_a.sorted.each do |path|
     o = base[path]?
     a = ours[path]?

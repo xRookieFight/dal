@@ -1,0 +1,97 @@
+@[Unsafe("syncs and maps files through the platform, and every read of a mapping is checked against its size")]
+module engine/disk
+
+import std/file::{File}
+import std/dir::{Dir}
+import std/random::{Random}
+import engine/errors::{DalError}
+
+lib Disk
+  {% if flag?(:win32) %}
+    fun FlushFileBuffers(handle : Void*) : Int32
+  {% else %}
+    fun sync = fsync(fd : Int32) : Int32
+    fun mmap(at : Void*, size : UInt64, access : Int32, flags : Int32, fd : Int32, offset : Int64) : Void*
+    fun munmap(at : Void*, size : UInt64) : Int32
+  {% end %}
+end
+
+def barrier(file : IyiIO) : Nil
+  {% if flag?(:win32) %}
+    raise "cannot write to the disk" if Disk.FlushFileBuffers(Pointer(Void).new(file.handle.to_u64)) == 0
+  {% else %}
+    raise "cannot write to the disk" if Disk.sync(file.fd) != 0
+  {% end %}
+end
+
+# Puts a whole file in place at once, so a reader or a crash never sees half of it.
+pub def replace_file(path : String, data : String, sync : Bool = true) : Nil
+  folder = File.dirname(path)
+  Dir.mkdir_p(folder) unless Dir.exists?(folder)
+  temporary = "#{path}.#{Random::Secure.hex(6)}"
+  File.open(temporary, "w") do |file|
+    file.write(data)
+    file.flush
+    barrier(file) if sync
+  end
+  File.rename(temporary, path)
+end
+
+pub def append_file(path : String, data : String) : Nil
+  File.open(path, "a") do |file|
+    file.write(data)
+    file.flush
+    barrier(file)
+  end
+end
+
+# A file mapped into memory, for one that never changes or only grows. Reading an object is a
+# copy and no system call.
+pub class Mapped
+  @at = Pointer(UInt8).new(0_u64)
+  @size = 0_i64
+  {% if flag?(:win32) %}
+    @held = ""
+  {% end %}
+
+  def initialize(@path : String)
+  end
+
+  def read(offset : Int64, count : Int64) : String | DalError
+    load if offset + count > @size
+    return DalError.new("damaged file: #{@path}") if offset < 0 || count < 0 || offset + count > @size
+    from = @at + offset
+    String.new(count.to_i32) { |target| target.copy_from(from, count.to_i32) }
+  end
+
+  private def load : Nil
+    close
+    return unless File.exists?(@path)
+    {% if flag?(:win32) %}
+      @held = File.read(@path)
+      @at = @held.to_unsafe
+      @size = @held.bytesize.to_i64
+    {% else %}
+      file = File.open(@path, "r", 64)
+      size = File.size(@path).to_i64
+      if size > 0
+        # read only and shared, the mapping outlives the descriptor
+        at = Disk.mmap(Pointer(Void).new(0_u64), size.to_u64, 1, 1, file.fd, 0_i64)
+        unless at.address == 0_u64 &- 1_u64
+          @at = at.as(Pointer(UInt8))
+          @size = size
+        end
+      end
+      file.close
+    {% end %}
+  end
+
+  def close : Nil
+    {% if flag?(:win32) %}
+      @held = ""
+    {% else %}
+      Disk.munmap(@at.as(Pointer(Void)), @size.to_u64) if @size > 0
+    {% end %}
+    @size = 0_i64
+  end
+end

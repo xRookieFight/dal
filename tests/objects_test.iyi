@@ -11,7 +11,7 @@ import engine/bytes::{from_hex, varint}
 import engine/delta::{DeltaIndex, apply_delta}
 import engine/errors::{DalError}
 import engine/objects::{Commit, Entry, Person, FILE, FOLDER, COMMIT, encode_folder, object_id, parse_folder, safe_name?}
-import engine/pack::{MAX_OBJECT}
+import engine/pack::{MAX_OBJECT, sealed}
 import engine/store::{ObjectStore}
 
 raise "id" unless object_id(FILE, "abc") == SHA256.hexdigest("\u0001\u0003abc")
@@ -59,7 +59,7 @@ raise "again" unless other.receive(pack).or_panic == ids
 
 [0, 8, 40, 500, pack.bytesize - 1].each { |at| raise "cut pack" unless other.receive(pack[0, at]).is_a?(DalError) }
 raise "flipped" unless other.receive(pack[0, 99] + "\u0001" + pack[100, pack.bytesize - 100]).is_a?(DalError)
-seal = ->(body : String) { body + from_hex(SHA256.hexdigest(body)) }
+seal = ->(body : String) { sealed(body) }
 bomb = Zstd.compress("\0" * 50000000)
 raise "bomb" unless other.receive(seal.call("DALPACK1\u0001\u0011\u000A" + varint(bomb.bytesize.to_i64) + bomb)).is_a?(DalError)
 raise "loose base" unless other.receive(seal.call("DALPACK1\u0001\u0021\u0001\u0001" + from_hex("0" * 64) + "x")).is_a?(DalError)

@@ -6,7 +6,6 @@ import std/dir::{Dir}
 import std/http::{HTTP, HTTPError, Response}
 import std/socket::{SocketError}
 import engine/errors::{DalError}
-import engine/objects::{Entry}
 import engine/refs::{RefChange, RefTable, valid_ref?}
 import engine/repository::{Repository}
 import engine/wire::{PushRequest, VERSION, answer_fetch, answer_objects, answer_push, answer_refs}
@@ -132,7 +131,7 @@ pub def push_request(repo : Repository, changes : Array(RefChange), options : Ha
     changes.each { |change| io << "update " << change.name << " " << (change.old || "-") << " " << (change.new || "-") << "\n" }
     options.each { |key, value| io << "option " << key << " " << value << "\n" }
     io << "\n"
-    io << repo.objects.bundle(ids)! unless ids.empty?
+    io << repo.objects.pack(ids)! unless ids.empty?
   end
 end
 
@@ -170,6 +169,6 @@ pub def clone(url : String, path : String, everything : Bool = false) : Reposito
   tip = repo.refs.table!["remotes/origin/#{branch.partition("/")[2]}"]?
   changes = tip ? [RefChange.new(branch, nil, tip)] : [] of RefChange
   repo.refs.update(changes, "clone", "clone #{remote.url}", branch)!
-  Worktree.of(repo)!.replace({} of String => Entry, repo.files_of(tip)!)!
+  Worktree.of(repo)!.move_files(nil, tip)!
   repo
 end

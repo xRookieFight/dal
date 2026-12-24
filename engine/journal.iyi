@@ -1,0 +1,100 @@
+module engine/journal
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import engine/bytes::{fixed, read_fixed}
+import engine/disk::{Mapped, append_file}
+import engine/errors::{DalError}
+
+ROW = 48
+
+struct Spot
+  getter offset : Int64
+  getter count : Int64
+
+  def initialize(@offset : Int64, @count : Int64)
+  end
+end
+
+# Where new objects go: one file that only grows, and next to it a row for each object with its
+# raw id, offset and size. A commit costs two appends however many objects it has.
+pub class Journal
+  @spots = {} of String => Spot
+  @known = 0_i64
+  @data : Mapped
+
+  def initialize(@path : String)
+    @data = Mapped.new(@path)
+    refresh
+  end
+
+  private def rows : String
+    @path + ".index"
+  end
+
+  # Picks up what other processes have appended since.
+  def refresh : Nil
+    size = File.exists?(rows) ? File.size(rows).to_i64 : 0_i64
+    return if size - @known < ROW
+    file = File.open(rows, "r")
+    file.seek(@known)
+    text = file.read_bytes((size - @known).to_i32)
+    file.close
+    at = 0
+    # an append cut short leaves part of a row, which the next one removes
+    while at + ROW <= text.bytesize
+      @spots[text[at, 32]] = Spot.new(read_fixed(text, at + 32, 8), read_fixed(text, at + 40, 8))
+      at += ROW
+    end
+    @known += at
+  end
+
+  def has?(raw : String) : Bool
+    @spots.has_key?(raw)
+  end
+
+  def read(raw : String) : String? | DalError
+    spot = @spots[raw]? || return nil
+    @data.read(spot.offset, spot.count)
+  end
+
+  def ids : Array(String)
+    @spots.keys
+  end
+
+  def size : Int64
+    File.exists?(@path) ? File.size(@path).to_i64 : 0_i64
+  end
+
+  # One writer at a time.
+  def append(forms : Hash(String, String)) : Nil
+    folder = File.dirname(@path)
+    Dir.mkdir_p(folder) unless Dir.exists?(folder)
+    lock = File.open(@path + ".lock", "a")
+    defer lock.close
+    raise "cancelled while waiting to write objects" if lock.flock_exclusive.is_a?(Cancelled)
+    refresh
+    File.truncate(rows, @known) if File.exists?(rows) && File.size(rows).to_i64 > @known
+    offset = size
+    index = String::Builder.new(forms.size * ROW)
+    data = String::Builder.new
+    forms.each do |raw, form|
+      index << raw << fixed(offset, 8) << fixed(form.bytesize.to_i64, 8)
+      data << form
+      offset += form.bytesize
+    end
+    # a row must never point at bytes that did not reach the disk
+    append_file(@path, data.to_s)
+    append_file(rows, index.to_s)
+    refresh
+  end
+
+  # Only for a caller that has every object somewhere else and holds the repository alone.
+  def clear : Nil
+    @data.close
+    [rows, @path].each { |path| File.delete(path) if File.exists?(path) }
+    @spots.clear
+    @known = 0_i64
+  end
+end

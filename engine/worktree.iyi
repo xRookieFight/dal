@@ -6,13 +6,14 @@ import std/dir::{Dir}
 import std/parallel
 import std/random::{Random}
 import std/time::{Time}
-import engine/bytes::{id?}
+import engine/bytes::{Reader, from_hex, id?, write_text, write_varint}
 import engine/diff::{FileChange, FileDiff, compare_files, diff_texts}
+import engine/disk::{replace_file}
 import engine/errors::{DalError}
 import engine/ignore::{IgnoreRules}
 import engine/merge::{merge_commits, merge_files}
 import engine/objects::{Entry, FILE, object_id, safe_name?}
-import engine/pack::{store_form}
+import engine/pack::{SEAL, sealed, sealed?, store_form}
 import engine/refs::{RefChange, RefTable}
 import engine/repository::{Repository}
 
@@ -24,6 +25,52 @@ struct Cached
 
   def initialize(@size : Int64, @time : Int64, @type : Int32, @id : String)
   end
+end
+
+# One name in a folder. The type is 0 for a folder and -1 for what cannot be stored, such as a socket.
+struct Seen
+  getter path : String
+  getter type : Int32
+  getter size : Int64
+  getter time : Int64
+
+  def initialize(@path : String, @type : Int32, @size : Int64, @time : Int64)
+  end
+end
+
+def look_into(root : String, folder : String) : Array(Seen)
+  full = "#{root}/#{folder}"
+  Dir.children(full).compact_map do |name|
+    info = File.info?("#{full}#{name}", follow_symlinks: false)
+    next nil unless info
+    type = info.directory? ? 0 : (info.symlink? ? 3 : (info.file? ? (info.permissions.owner_execute? ? 2 : 1) : -1))
+    Seen.new(folder + name, type, info.size, info.modification_time)
+  end
+end
+
+struct Output
+  getter path : String
+  getter data : String
+  getter type : Int32
+  # Whether something is there that has to be swapped out in one step.
+  getter over : Bool
+
+  def initialize(@path : String, @data : String, @type : Int32, @over : Bool)
+  end
+end
+
+def write_out(root : String, one : Output, suffix : String) : Seen
+  full = "#{root}/#{one.path}"
+  target = one.over ? full + suffix : full
+  if one.type == 3
+    File.symlink(one.data, target)
+  else
+    File.write(target, one.data)
+    File.chmod(target, 0o755) if one.type == 2
+  end
+  File.rename(target, full) if one.over
+  info = File.info(full, follow_symlinks: false)
+  Seen.new(one.path, one.type, info.size, info.modification_time)
 end
 
 # The id of a file on disk, and its stored form if that is asked for.
@@ -46,6 +93,11 @@ pub class Worktree
   getter repo : Repository
   getter root : String
   @cache = {} of String => Cached
+  # The folder whose files are exactly what the cache holds, or an empty string.
+  @settled = ""
+  # A folder and its files, to work out others from.
+  @known : {String, Hash(String, Entry)}? = nil
+  @dirty = false
 
   def initialize(@repo : Repository, @root : String)
     load
@@ -59,25 +111,80 @@ pub class Worktree
   private def load : Nil
     file = @repo.path + "/state"
     return unless File.exists?(file)
-    File.read(file).split('\n').each do |line|
-      cells = line.split('\t', 5)
-      next if cells.size != 5 || !id?(cells[3])
-      size = cells[0].to_i64? || next
-      time = cells[1].to_i64? || next
-      @cache[cells[4]] = Cached.new(size, time, cells[2].to_i? || next, cells[3])
-    end
+    text = File.read(file)
+    return unless sealed?(text)
+    reader = Reader.new(text[0, text.bytesize - SEAL])
+    read_state(reader)
+    @known = {@settled, entries} unless @settled.empty?
   end
 
-  # A file touched in the second the scan began may change again within that second and look the
-  # same, so it is not remembered.
-  private def save(started : Int64) : Nil
-    @cache.keys.each { |path| @cache.delete(path) if @cache[path].time >= started }
-    text = String.build do |io|
-      @cache.each { |path, item| io << item.size << "\t" << item.time << "\t" << item.type << "\t" << item.id << "\t" << path << "\n" unless path.includes?("\n") }
+  private def read_state(reader : Reader) : Nil | DalError
+    settled = reader.text!
+    until reader.done?
+      type = reader.byte!
+      size = reader.varint! - 1
+      time = reader.varint!
+      id = reader.id!
+      @cache[reader.text!] = Cached.new(size, time, type, id)
     end
-    temporary = "#{@repo.path}/state-#{Random::Secure.hex(6)}"
-    File.write(temporary, text)
-    File.rename(temporary, @repo.path + "/state")
+    @settled = settled
+    nil
+  end
+
+  private def entries : Hash(String, Entry)
+    all = {} of String => Entry
+    @cache.each { |path, item| all[path] = Entry.new(item.type, "", item.id) }
+    all
+  end
+
+  private def save : Nil
+    return unless @dirty
+    text = String.build do |io|
+      write_text(io, @settled)
+      @cache.each do |path, item|
+        io.write_byte(item.type.to_u8)
+        write_varint(io, item.size + 1)
+        write_varint(io, item.time < 0 ? 0_i64 : item.time)
+        io << from_hex(item.id)
+        write_text(io, path)
+      end
+    end
+    # losing it costs a slower status, so it does not wait for the disk
+    replace_file(@repo.path + "/state", sealed(text), sync: false)
+    @dirty = false
+  end
+
+  # Notes that the files here are now exactly those of a folder.
+  private def settle(folder : String, files : Hash(String, Entry)) : Nil
+    @known = {folder, files}
+    return if @settled == folder
+    @settled = folder
+    @dirty = true
+  end
+
+  # The files of a commit. Folders it shares with the last one asked for are not read again.
+  def at(commit : String?) : Hash(String, Entry) | DalError
+    return {} of String => Entry unless commit
+    folder = @repo.objects.commit(commit)!.folder
+    if known = @known
+      return known[1] if known[0] == folder
+      sides = @repo.split_folders(known[0], folder)!
+      files = known[1].dup
+      sides[0].each_key { |path| files.delete(path) }
+      sides[1].each { |path, entry| files[path] = entry }
+      return files
+    end
+    files = @repo.files(folder)!
+    @known = {folder, files}
+    files
+  end
+
+  # A size of -1 matches no file. It stands for one touched in the second it was read, which may
+  # change again within that second and look the same.
+  private def remember(path : String, size : Int64, time : Int64, type : Int32, id : String, started : Int64) : Nil
+    @cache[path] = Cached.new(time >= started ? -1_i64 : size, time, type, id)
+    @settled = ""
+    @dirty = true
   end
 
   # Contents of a file as they would be stored, following no links.
@@ -87,17 +194,6 @@ pub class Worktree
     return nil unless info
     return File.readlink(full) if info.symlink?
     info.file? ? File.read(full) : nil
-  end
-
-  # The entry for a file, with an empty id when its contents have to be read first.
-  private def measure(path : String, info : File::Info) : Entry
-    known = @cache[path]?
-    type = info.symlink? ? 3 : (info.permissions.owner_execute? ? 2 : 1)
-    if known && known.size == info.size && known.time == info.modification_time && known.type == type
-      return Entry.new(type, "", known.id)
-    end
-    @cache[path] = Cached.new(info.size, info.modification_time, type, "")
-    Entry.new(type, "", "")
   end
 
   # Reads files on every core. With store their contents go into the repository on the way.
@@ -110,60 +206,96 @@ pub class Worktree
 
   # Every file here that is tracked or not ignored.
   def files(tracked : Hash(String, Entry), store : Bool = false) : Hash(String, Entry) | DalError
+    started = Time.utc.to_unix
     found = {} of String => Entry
+    stale = [] of Seen
+    walk(tracked, found, stale)!
+    digest(stale.map(&.path), store).each_with_index do |id, i|
+      seen = stale[i]
+      remember(seen.path, seen.size, seen.time, seen.type, id, started)
+      found[seen.path] = Entry.new(seen.type, "", id)
+    end
+    if @cache.size > found.size
+      @cache.keys.each { |path| @cache.delete(path) unless found.has_key?(path) }
+      @settled = ""
+      @dirty = true
+    end
+    found
+  end
+
+  # Goes down one level of folders at a time and looks into all folders of a level at once.
+  private def walk(tracked : Hash(String, Entry), found : Hash(String, Entry), stale : Array(Seen)) : Nil | DalError
+    rules = IgnoreRules.new
+    exclude = @repo.path + "/exclude"
+    rules.add(File.read(exclude)) if File.exists?(exclude)
+    folders = nil.as(Set(String)?)
+    root = @root
+    level = [""]
+    until level.empty?
+      below = [] of String
+      level.map_parallel { |folder| look_into(root, folder) }.each_with_index do |list, i|
+        folder = level[i]
+        inner = list.any? { |seen| seen.path.bytesize == folder.bytesize + 4 && seen.path.ends_with?(".dal") }
+        # a repository inside this one keeps its own history
+        next if inner && !folder.empty? && File.exists?("#{root}/#{folder}.dal/format")
+        ignore = folder + ".dalignore"
+        rules.add(File.read("#{root}/#{ignore}"), folder) if list.any? { |seen| seen.path == ignore && seen.type > 0 }
+        list.each do |seen|
+          path = seen.path
+          if seen.type == 0
+            next if path == ".dal"
+            if rules.ignored?(path, true)
+              kept = folders || folders_of(tracked)
+              folders = kept
+              next unless kept.includes?(path)
+            end
+            below << path + "/"
+          elsif seen.type > 0
+            next if rules.ignored?(path, false) && !tracked.has_key?(path)
+            known = @cache[path]?
+            if known && known.size == seen.size && known.time == seen.time && known.type == seen.type
+              found[path] = Entry.new(seen.type, "", known.id)
+              next
+            end
+            return DalError.new("this name cannot be stored: #{path}") unless safe_name?(path[folder.bytesize, path.bytesize - folder.bytesize])
+            stale << seen
+            found[path] = Entry.new(seen.type, "", "")
+          end
+        end
+      end
+      level = below
+    end
+    nil
+  end
+
+  private def folders_of(files : Hash(String, Entry)) : Set(String)
     folders = Set(String).new
-    tracked.each_key do |path|
+    files.each_key do |path|
       at = path.index("/")
       while at
         folders.add(path[0, at])
         at = path.index("/", at + 1)
       end
     end
-    rules = IgnoreRules.new
-    exclude = @repo.path + "/exclude"
-    rules.add(File.read(exclude)) if File.exists?(exclude)
-    started = Time.utc.to_unix
-    walk("", rules, tracked, folders, found)!
-    stale = found.keys.select { |path| found[path].id.empty? }
-    digest(stale, store).each_with_index do |id, i|
-      item = @cache[stale[i]]
-      @cache[stale[i]] = Cached.new(item.size, item.time, item.type, id)
-      found[stale[i]] = Entry.new(item.type, "", id)
-    end
-    @cache.keys.each { |path| @cache.delete(path) unless found.has_key?(path) }
-    save(started)
-    found
-  end
-
-  private def walk(folder : String, rules : IgnoreRules, tracked : Hash(String, Entry), folders : Set(String), found : Hash(String, Entry)) : Nil | DalError
-    ignore = "#{@root}/#{folder}.dalignore"
-    rules.add(File.read(ignore), folder) if File.file?(ignore)
-    Dir.children(folder.empty? ? @root : "#{@root}/#{folder}").sorted.each do |name|
-      next if name == ".dal"
-      path = folder + name
-      info = File.info?("#{@root}/#{path}", follow_symlinks: false)
-      next unless info
-      if info.directory?
-        next if rules.ignored?(path, true) && !folders.includes?(path)
-        # a repository inside this one keeps its own history
-        next if File.exists?("#{@root}/#{path}/.dal/format")
-        walk(path + "/", rules, tracked, folders, found)!
-      elsif info.file? || info.symlink?
-        next if rules.ignored?(path, false) && !tracked.has_key?(path)
-        return DalError.new("this name cannot be stored: #{path}") unless safe_name?(name)
-        found[path] = measure(path, info)
-      end
-    end
-    nil
+    folders
   end
 
   def head_files : Hash(String, Entry) | DalError
-    @repo.files_of(@repo.refs.table!.commit)
+    at(@repo.refs.table!.commit)
   end
 
   def status : Array(FileChange) | DalError
-    head = head_files!
-    compare_files(head, files(head)!)
+    changes_from(@repo.refs.table!.commit)
+  end
+
+  # What is different here from a commit.
+  def changes_from(commit : String?) : Array(FileChange) | DalError
+    old = at(commit)!
+    now = files(old)!
+    changes = compare_files(old, now)
+    settle(@repo.objects.commit(commit)!.folder, now) if commit && changes.empty?
+    save
+    changes
   end
 
   def diff(change : FileChange, context : Int32 = 3) : FileDiff | DalError
@@ -192,7 +324,10 @@ pub class Worktree
         at = path.index("/", at + 1)
       end
     end
-    @repo.write_folder(result)
+    folder = @repo.write_folder(result)
+    settle(folder, result) if scopes.empty? && absent.empty?
+    save
+    folder
   end
 
   def pending : PendingMerge?
@@ -238,7 +373,7 @@ pub class Worktree
     return DalError.new("a commit needs a message") if message.strip.empty?
     id = ""
     @repo.objects.batch do
-      folder = capture(@repo.files_of(tip)!, scopes)!
+      folder = capture(at(tip)!, scopes)!
       if amend && last
         id = @repo.write_commit(folder, last.parents, last.author, message, me, last.change)
       else
@@ -260,8 +395,9 @@ pub class Worktree
   end
 
   # Turns the files here from one state into another. Refuses before touching anything if a file
-  # that has to change holds work that is in neither state.
-  def replace(from : Hash(String, Entry), to : Hash(String, Entry), force : Bool = false) : Nil | DalError
+  # that has to change holds work that is in neither state. The folder names the new state if it is
+  # stored.
+  def replace(from : Hash(String, Entry), to : Hash(String, Entry), folder : String = "", force : Bool = false) : Nil | DalError
     now = files(from)!
     changed = compare_files(from, to).flat_map { |change| [change.path, change.from] }.uniq
     changed = (compare_files(now, to).flat_map { |change| [change.path, change.from] } + changed).uniq if force
@@ -278,14 +414,24 @@ pub class Worktree
       return DalError.new("these files have changes that would be lost: #{blocked.sorted.join(", ")}") unless blocked.empty?
     end
     @repo.objects.need(changed.compact_map { |path| to[path]? }.map(&.id))!
-    changed.each { |path| remove(path) unless to.has_key?(path) }
+    clean = force || compare_files(now, from).empty?
+    @settled = ""
+    @dirty = true
     changed.each do |path|
-      if entry = to[path]?
-        write(path, entry)! unless same?(now[path]?, entry) && read(path)
-      end
+      next if to.has_key?(path)
+      remove(path)
+      @cache.delete(path)
     end
-    files(to)!
+    write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }, to)!
+    settle(folder, to) if clean && !folder.empty?
+    save
     nil
+  end
+
+  # Turns the files of one commit into those of another and leaves unrelated changes alone.
+  def move_files(from : String?, to : String?) : Nil | DalError
+    folder = to ? @repo.objects.commit(to)!.folder : ""
+    replace(at(from)!, at(to)!, folder)
   end
 
   private def same?(a : Entry?, b : Entry?) : Bool
@@ -321,21 +467,34 @@ pub class Worktree
     true
   end
 
-  private def write(path : String, entry : Entry) : Nil | DalError
-    return DalError.new("#{path} is behind a file or a link") unless plain_parents?(path)
-    full = @root + "/" + path
-    data = @repo.objects.file(entry.id)!
-    Dir.mkdir_p(File.dirname(full))
-    info = present?(full)
-    return DalError.new("a folder is in the way: #{path}") if info && info.directory?
-    temporary = "#{File.dirname(full)}/.dal-#{Random::Secure.hex(6)}"
-    if entry.link?
-      File.symlink(data, temporary)
-    else
-      File.write(temporary, data)
-      File.chmod(temporary, 0o755) if entry.executable?
+  # Writes files on every core, after making sure on one that each has a plain folder to go to.
+  private def write(paths : Array(String), files : Hash(String, Entry)) : Nil | DalError
+    started = Time.utc.to_unix
+    root = @root
+    suffix = ".dal-" + Random::Secure.hex(6)
+    folders = Set(String).new
+    from = 0
+    while from < paths.size
+      batch = [] of Output
+      load = 0_i64
+      while from < paths.size && load < 67108864_i64
+        path = paths[from]
+        from += 1
+        folder = path[0, path.rindex("/") || 0]
+        if folders.add(folder)
+          return DalError.new("#{path} is behind a file or a link") unless plain_parents?(path)
+          Dir.mkdir_p(File.dirname(root + "/" + path))
+        end
+        info = present?(root + "/" + path)
+        return DalError.new("a folder is in the way: #{path}") if info && info.directory?
+        data = @repo.objects.file(files[path].id)!
+        load += data.bytesize
+        batch << Output.new(path, data, files[path].type, !info.nil?)
+      end
+      batch.map_parallel { |one| write_out(root, one, suffix) }.each do |seen|
+        remember(seen.path, seen.size, seen.time, seen.type, files[seen.path].id, started)
+      end
     end
-    File.rename(temporary, full)
     nil
   end
 
@@ -343,7 +502,7 @@ pub class Worktree
     return DalError.new("finish or abort the merge first") if pending
     table = @repo.refs.table!
     target = id?(head) ? head : (table[head]? || return DalError.new("no such branch: #{head.partition("/")[2]}"))
-    replace(@repo.files_of(table.commit)!, @repo.files_of(target)!)!
+    move_files(table.commit, target)!
     @repo.refs.update([] of RefChange, who, what, head)!
     nil
   end
@@ -356,7 +515,7 @@ pub class Worktree
   # Keeps uncommitted work under a hidden ref before a command throws it away, so undo can bring it back.
   private def keep(what : String) : Nil | DalError
     table = @repo.refs.table!
-    head = @repo.files_of(table.commit)!
+    head = at(table.commit)!
     return nil if compare_files(head, files(head)!).empty?
     tip = table.commit
     me = Repository.person("dal", "")
@@ -369,7 +528,7 @@ pub class Worktree
   def restore(commit : String, scopes : Array(String)) : Int32 | DalError
     head = head_files!
     now = files(head)!
-    wanted = @repo.files_of(commit)!
+    wanted = at(commit)!
     target = {} of String => Entry
     now.each { |path, entry| target[path] = entry unless inside?(path, scopes) }
     wanted.each { |path, entry| target[path] = entry if inside?(path, scopes) }
@@ -385,10 +544,10 @@ pub class Worktree
     me = @repo.identity!
     table = @repo.refs.table!
     ours = table.commit
-    old = @repo.files_of(ours)!
+    old = at(ours)!
     what = "merge #{name}"
     if ours.nil? || @repo.ancestor?(ours, theirs)!
-      replace(old, @repo.files_of(theirs)!)!
+      move_files(ours, theirs)!
       move(table, theirs, me.label, what)!
       return theirs
     end
@@ -424,8 +583,8 @@ pub class Worktree
     return DalError.new("a merge has more than one parent to compare with") if commit.parents.size > 1
     table = @repo.refs.table!
     tip = table.commit || return DalError.new("no commits yet")
-    before = @repo.files_of(commit.parents.first?)!
-    after = @repo.files_of(id)!
+    before = at(commit.parents.first?)!
+    after = at(id)!
     head = head_files!
     merged = merge_files(@repo, reverse ? after : before, head, reverse ? before : after, "ours", id[0, 10])!
     return DalError.new("conflicts in #{merged.conflicts.join(", ")}") unless merged.conflicts.empty?
@@ -448,9 +607,8 @@ pub class Worktree
     operation = @repo.refs.undo(who)!
     after = @repo.refs.table!.commit
     if saved = operation.changes.find { |change| change.name == "saves/last" }
-      work = @repo.files_of(saved.new)!
       # work done since then stays when it does not touch the saved files
-      moved = replace(@repo.files_of(after)!, work)
+      moved = move_files(after, saved.new)
       if moved.is_a?(DalError)
         @repo.refs.update(operation.changes, operation.who, operation.what)!
         return moved
@@ -459,7 +617,7 @@ pub class Worktree
     end
     committed = operation.what.starts_with?("commit ") || operation.what.starts_with?("amend ")
     unless committed || before == after
-      moved = replace(@repo.files_of(before)!, @repo.files_of(after)!)
+      moved = move_files(before, after)
       if moved.is_a?(DalError)
         @repo.refs.update(operation.changes, operation.who, operation.what, operation.head[1])!
         return moved

@@ -42,7 +42,7 @@ pub def answer_fetch(repo : Repository, request : String) : String | DalError
   open = Set(String).new
   repo.refs.table!.all.each { |name, id| open.add(id) if shared?(name) || name.starts_with?("reviews/") }
   want.each { |id| return DalError.new("not offered here: #{id}") unless open.includes?(id) }
-  repo.objects.bundle(repo.missing(want, have, tip)!)
+  repo.objects.pack(repo.missing(want, have, tip)!)
 end
 
 # One id per line. Only file contents are given, which is all a partial clone lacks.
@@ -50,7 +50,7 @@ pub def answer_objects(repo : Repository, request : String) : String | DalError
   ids = request.split('\n').reject(&.empty?)
   return DalError.new("too many objects in one request") if ids.size > 1000000
   ids.each { |id| return DalError.new("object not found: #{id}") unless repo.objects.has?(id) }
-  repo.objects.bundle(ids)
+  repo.objects.pack(ids.uniq)
 end
 
 pub class PushRequest

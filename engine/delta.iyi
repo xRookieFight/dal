@@ -1,3 +1,4 @@
+@[Unsafe("compares and hashes words through raw pointers for speed, every position is checked against both sizes first")]
 module engine/delta
 
 import engine/bytes::{Reader, write_varint}
@@ -29,10 +30,10 @@ pub def apply_delta(base : String, delta : String, limit : Int64) : String | Dal
   output.to_s
 end
 
-def block_hash(data : String, at : Int32) : UInt32
-  h = 2166136261_u32
-  BLOCK.times { |i| h = (h ^ data.byte_at(at + i).to_u32) &* 16777619_u32 }
-  h
+def block_hash(at : Pointer(UInt8)) : UInt32
+  a = at.as(Pointer(UInt64)).value &* 11400714785074694791_u64
+  b = (at + 8).as(Pointer(UInt64)).value &* 14029467366897019727_u64
+  ((a ^ (a.unsafe_shr(29)) &+ b).unsafe_shr(32) & 4294967295_u64).to_u32
 end
 
 # Blocks of an object by their hash, so one base can be tried against many targets.
@@ -48,9 +49,10 @@ pub class DeltaIndex
     end
     @slots = Array(Int32).new(size, -1)
     @mask = (size - 1).to_u32
+    source = @base.to_unsafe
     i = blocks - 1
     while i >= 0
-      @slots[(block_hash(@base, i * BLOCK) & @mask).to_i32] = i * BLOCK
+      @slots[(block_hash(source + i * BLOCK) & @mask).to_i32] = i * BLOCK
       i -= 1
     end
   end
@@ -63,16 +65,18 @@ pub class DeltaIndex
 
   # Nil when the delta would not come out smaller than limit.
   def encode(target : String, limit : Int32) : String?
-    io = String::Builder.new(limit)
+    io = String::Builder.new
     write_varint(io, @base.bytesize.to_i64)
     write_varint(io, target.bytesize.to_i64)
+    old = @base.to_unsafe
+    new = target.to_unsafe
     at = 0
     pending = 0
     while at + BLOCK <= target.bytesize
-      found = @slots[(block_hash(target, at) & @mask).to_i32]
+      found = @slots[(block_hash(new + at) & @mask).to_i32]
       size = 0
       if found >= 0
-        while found + size < @base.bytesize && at + size < target.bytesize && @base.byte_at(found + size) == target.byte_at(at + size)
+        while found + size < @base.bytesize && at + size < target.bytesize && old[found + size] == new[at + size]
           size += 1
         end
       end
@@ -81,7 +85,7 @@ pub class DeltaIndex
         return nil if at - pending > limit
         next
       end
-      while found > 0 && at > pending && @base.byte_at(found - 1) == target.byte_at(at - 1)
+      while found > 0 && at > pending && old[found - 1] == new[at - 1]
         found -= 1
         at -= 1
         size += 1

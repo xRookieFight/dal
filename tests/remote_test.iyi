@@ -28,7 +28,7 @@ commits = [] of String
   40.times { |k| File.write(root + "/one/f#{k}", "#{k}") } if i == 0
   commits << tree.commit("commit #{i}").or_panic
 end
-raise "batched" unless Dir.children(root + "/one/.dal/packs").size == 2
+raise "journal" unless Dir.empty?(root + "/one/.dal/packs") && File.size(root + "/one/.dal/recent.index") >= 48 * 56
 main = ->(repo : Repository) { [{"heads/main", repo.resolve("main").or_panic.as(String?)}] }
 raise "push" unless push(one, "origin", main.call(one), false, "Ada").or_panic.size == 1
 raise "push again" unless push(one, "origin", main.call(one), false, "Ada").or_panic.empty?

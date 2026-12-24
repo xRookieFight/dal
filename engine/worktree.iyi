@@ -465,7 +465,7 @@ pub class Worktree
       remove(path)
       @cache.delete(path)
     end
-    write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }, to)!
+    write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }.sorted, to)!
     settle(folder, to) if clean && !folder.empty?
     save
     nil
@@ -515,7 +515,11 @@ pub class Worktree
     while from < paths.size
       batch = [] of Output
       load = 0_i64
-      while from < paths.size && load < 67108864_i64
+      # few enough at a time that the opened blocks are still around when they are read
+      until_next = from + 2048
+      upcoming = paths[from, paths.size - from < 2048 ? paths.size - from : 2048]
+      @repo.objects.warm(upcoming.map { |path| files[path].id })
+      while from < paths.size && from < until_next && load < 67108864_i64
         path = paths[from]
         from += 1
         folder = path[0, path.rindex("/") || 0]

@@ -314,6 +314,7 @@ pub def diff_files(repo : Repository, changes : Array(FileChange), context : Int
   ids = [] of String
   changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
   repo.objects.need(ids)!
+  repo.objects.warm(ids)
   diff_all(changes, context) do |change|
     old = change.old
     new = change.new

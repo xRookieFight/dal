@@ -109,6 +109,12 @@ pub class ObjectStore
     read(id, FILE)
   end
 
+  # Gets ready to read all of these soon, using every core.
+  def warm(ids : Array(String)) : Nil
+    raws = ids.map { |id| from_hex(id) }
+    packs.each { |pack| pack.warm(raws.compact_map { |raw| pack.find(raw) }) }
+  end
+
   def folder(id : String) : Array(Entry) | DalError
     parse_folder(read(id, FOLDER)!)
   end

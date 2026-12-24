@@ -40,7 +40,7 @@ DEPTH     =      40
 MAX_DELTA = 4194304
 
 # Opened blocks a pack keeps around, in bytes.
-MAX_CACHED = 33554432
+MAX_CACHED = 67108864
 
 # Most unpacked bytes held at once while a pack is checked, unless one object alone is larger.
 MAX_HELD = 268435456_i64
@@ -383,6 +383,11 @@ pub def open_section(data : String, at : Int32) : Array(Opened) | DalError
   found
 end
 
+def open_block(raw : String) : String | DalError
+  reader = Reader.new(raw)
+  read_body(reader, read_head(reader)!)
+end
+
 pub def index_of(placed : Array(Placed)) : String
   ordered = placed.sorted_by(&.id)
   counts = Array(Int64).new(256, 0_i64)
@@ -512,15 +517,40 @@ pub class Pack
     if held = @blocks[at]?
       return held
     end
-    reader = Reader.new(section(at)!)
-    body = read_body(reader, read_head(reader)!)!
+    body = open_block(section(at)!)!
+    hold(at, body)
+    body
+  end
+
+  private def hold(at : Int64, body : String) : Nil
     if @held + body.bytesize > MAX_CACHED
       @blocks.clear
       @held = 0
     end
     @blocks[at] = body
     @held += body.bytesize
-    body
+  end
+
+  # Opens the blocks of these places on every core, for a caller about to read them all. What is
+  # left out or damaged is dealt with when it is read.
+  def warm(places : Array(Int64)) : Nil
+    wanted = places.select { |place| place & 16777215_i64 != 0 }.map { |place| section_of(place) }.uniq
+    wanted = wanted.reject { |at| @blocks.has_key?(at) }
+    return if wanted.size < 2
+    closed = [] of String
+    from = [] of Int64
+    size = 0_i64
+    wanted.each do |at|
+      raw = section(at)
+      next if raw.is_a?(DalError)
+      head = read_head(Reader.new(raw))
+      next if head.is_a?(DalError)
+      size += head.size
+      break if size > MAX_CACHED
+      closed << raw
+      from << at
+    end
+    closed.map_parallel(1) { |raw| open_block(raw) }.each_with_index { |body, i| hold(from[i], body) if body.is_a?(String) }
   end
 
   def read(place : Int64) : RawObject | DalError

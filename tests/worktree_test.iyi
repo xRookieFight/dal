@@ -1,0 +1,108 @@
+module tests/worktree_test
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/process::{Process}
+import std/random::{Random}
+import engine/errors::{DalError}
+import engine/ignore::{IgnoreRules, wildcard?}
+import engine/objects::{Entry}
+import engine/refs::{RefChange}
+import engine/repository::{Repository}
+import engine/worktree::{Worktree}
+
+[{"*.log", "a.log", true}, {"*.log", "d/a.log", false}, {"a/**/b", "a/b", true}, {"a/**/b", "a/x/y/b", true}, {"**/b", "x/b", true}, {"a/**", "a/x/y", true}, {"?x[a-c]", "1xb", true}, {"[!a]", "a", false}, {"\\*", "*", true}, {"\\*", "x", false}, {"a*b*c", "a1b2c", true}, {"a*b*c", "a1b2", false}].each do |row|
+  raise "wildcard #{row}" unless wildcard?(row[0], row[1]) == row[2]
+end
+rules = IgnoreRules.new
+rules.add("*.log\n!keep.log\nbuild/\n/top\n# note\n")
+rules.add("only", "sub/")
+[{"x/a.log", false, true}, {"x/keep.log", false, false}, {"build", true, true}, {"build", false, false}, {"top", false, true}, {"x/top", false, false}, {"sub/only", false, true}, {"only", false, false}].each do |row|
+  raise "rule #{row}" unless rules.ignored?(row[0], row[1]) == row[2]
+end
+
+root = Dir.tempdir + "/dal-worktree-" + Random::Secure.hex(8)
+ENV["XDG_CONFIG_HOME"] = root + "-config"
+Dir.mkdir_p(root + "/src/deep")
+repo = Repository.init(root).or_panic
+tree = Worktree.of(repo).or_panic
+raise "identity" unless tree.commit("x").is_a?(DalError)
+repo.config.set("user.name", "Ada").or_panic
+repo.config.set("user.email", "ada@example.com").or_panic
+raise "empty" unless tree.commit("x").is_a?(DalError)
+
+put = ->(path : String, text : String) { File.write(root + "/" + path, text); nil }
+get = ->(path : String) { tree.read(path) }
+put.call("a.txt", "one\ntwo\nthree\n")
+put.call("src/deep/run", "#!/bin/sh\n")
+File.chmod(root + "/src/deep/run", 0o755)
+File.symlink("a.txt", root + "/link")
+put.call(".dalignore", "*.tmp\n")
+put.call("x.tmp", "ignored")
+raise "status" unless tree.status.or_panic.map(&.path) == [".dalignore", "a.txt", "link", "src/deep/run"]
+first = tree.commit("first").or_panic
+raise "clean" unless tree.status.or_panic.empty? && tree.commit("again").is_a?(DalError)
+saved = repo.files_of(first).or_panic
+raise "types" unless saved["link"].link? && saved["src/deep/run"].executable? && repo.objects.file(saved["link"].id).or_panic == "a.txt"
+
+# same size within the same second must still be noticed
+put.call("a.txt", "one\nTWO\nthree\n")
+raise "racy" unless tree.status.or_panic.map(&.status) == ["modified"]
+put.call("b.txt", "b\n")
+second = tree.commit("only b", ["b.txt"]).or_panic
+raise "partial" unless tree.status.or_panic.map(&.path) == ["a.txt"] && repo.files_of(second).or_panic.has_key?("b.txt")
+third = tree.commit("both", amend: true).or_panic
+raise "amend" unless repo.objects.commit(third).or_panic.change == repo.objects.commit(second).or_panic.change && repo.objects.commit(third).or_panic.parents == [first] && tree.status.or_panic.empty?
+
+repo.refs.update([RefChange.new("heads/side", nil, first)], "t", "branch side").or_panic
+tree.switch("heads/side", "switch side").or_panic
+raise "switch" unless get.call("a.txt") == "one\ntwo\nthree\n" && get.call("b.txt").nil? && get.call("x.tmp") == "ignored" && tree.status.or_panic.empty?
+put.call("b.txt", "mine\n")
+raise "would lose" unless tree.switch("heads/main", "switch main").is_a?(DalError) && get.call("b.txt") == "mine\n"
+File.delete(root + "/b.txt")
+put.call("a.txt", "one\ntwo\nTHREE\n")
+put.call("c.txt", "c\n")
+side = tree.commit("side").or_panic
+raise "conflict" unless tree.merge(third, "main").or_panic.nil?
+raise "markers" unless tree.unresolved == ["a.txt"] && tree.commit("").is_a?(DalError) && get.call("b.txt") == "b\n"
+tree.abort.or_panic
+raise "abort" unless get.call("a.txt") == "one\ntwo\nTHREE\n" && get.call("b.txt").nil? && tree.status.or_panic.empty?
+tree.merge(third, "main").or_panic
+put.call("a.txt", "one\nTWO\nTHREE\n")
+merged = tree.commit("").or_panic
+raise "merged" unless repo.objects.commit(merged).or_panic.parents == [side, third] && tree.pending.nil? && repo.objects.commit(merged).or_panic.title == "Merge main"
+
+tree.undo.or_panic
+raise "undo commit" unless repo.resolve("side").or_panic == side && get.call("a.txt") == "one\nTWO\nTHREE\n" && !tree.status.or_panic.empty?
+tree.restore(side, [] of String).or_panic
+raise "restore" unless tree.status.or_panic.empty? && get.call("b.txt").nil? && get.call("x.tmp") == "ignored"
+
+tree.switch("heads/main", "switch main").or_panic
+fast = tree.merge(third, "main").or_panic
+raise "already merged" unless fast == third
+put.call("extra", "e\n")
+extra = tree.commit("extra").or_panic
+reverted = tree.pick(extra, reverse: true).or_panic
+raise "revert" unless get.call("extra").nil? && repo.objects.commit(reverted).or_panic.title == "Revert \"extra\""
+tree.switch("heads/side", "switch side").or_panic
+picked = tree.pick(extra).or_panic
+raise "pick" unless get.call("extra") == "e\n" && repo.objects.commit(picked).or_panic.change == repo.objects.commit(extra).or_panic.change
+tree.undo.or_panic
+raise "undo pick" unless get.call("extra").nil? && repo.resolve("@").or_panic == side
+tree.undo.or_panic
+raise "undo switch" unless repo.refs.table.or_panic.branch == "main" && get.call("c.txt").nil?
+
+# a link that replaced a folder must not redirect writes
+Dir.mkdir_p(root + "-outside")
+hostile = repo.files_of(reverted).or_panic
+hostile["src/deep/new"] = Entry.new(1, "", repo.write_file("escape"))
+Process.run("rm", ["-rf", root + "/src/deep"])
+File.symlink(root + "-outside", root + "/src/deep")
+raise "escaped" unless tree.replace(repo.files_of(reverted).or_panic, hostile).is_a?(DalError) && Dir.empty?(root + "-outside")
+
+ids = repo.living.or_panic
+repo.objects.repack(ids).or_panic
+raise "repack" unless Repository.open(root).or_panic.verify([merged, third, picked]).is_a?(Int32)
+[root, root + "-config", root + "-outside"].each { |path| Process.run("rm", ["-rf", path]) }

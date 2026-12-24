@@ -1,0 +1,74 @@
+module tests/remote_test
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/process::{Process}
+import std/random::{Random}
+import engine/errors::{DalError}
+import engine/refs::{RefChange}
+import engine/remote::{Remote, clone, connect, fetch, push}
+import engine/repository::{Repository}
+import engine/wire::{PushRequest, answer_fetch, answer_objects, answer_push}
+import engine/worktree::{Worktree}
+
+root = Dir.tempdir + "/dal-remote-" + Random::Secure.hex(8)
+ENV["XDG_CONFIG_HOME"] = root + "/config"
+ENV["DAL_NAME"] = "Ada"
+ENV["DAL_EMAIL"] = "ada@example.com"
+Repository.init(root + "/hub", true).or_panic
+
+one = Repository.init(root + "/one").or_panic
+one.config.set("remote.origin", root + "/hub").or_panic
+tree = Worktree.of(one).or_panic
+commits = [] of String
+5.times do |i|
+  File.write(root + "/one/a.txt", "version #{i}\n" * 50)
+  40.times { |k| File.write(root + "/one/f#{k}", "#{k}") } if i == 0
+  commits << tree.commit("commit #{i}").or_panic
+end
+raise "batched" unless Dir.children(root + "/one/.dal/packs").size == 2
+main = ->(repo : Repository) { [{"heads/main", repo.resolve("main").or_panic.as(String?)}] }
+raise "push" unless push(one, "origin", main.call(one), false, "Ada").or_panic.size == 1
+raise "push again" unless push(one, "origin", main.call(one), false, "Ada").or_panic.empty?
+hub = Repository.open(root + "/hub").or_panic
+raise "arrived" unless hub.refs.table.or_panic.commit == commits.last && hub.check.or_panic > 50
+
+two = clone(root + "/hub", root + "/two").or_panic
+raise "files" unless File.read(root + "/two/a.txt") == "version 4\n" * 50 && Worktree.of(two).or_panic.status.or_panic.empty?
+old = two.files_of(commits[1]).or_panic["a.txt"].id
+raise "partial" if two.objects.has?(old)
+raise "on demand" unless two.objects.file(old).or_panic == "version 1\n" * 50 && two.objects.has?(old)
+full = clone(root + "/hub", root + "/full", true).or_panic
+raise "everything" unless full.objects.has?(old) && full.check.is_a?(Int32)
+raise "clone into files" unless clone(root + "/hub", root + "/two").is_a?(DalError)
+
+# a push from a partial clone, seen by the first one
+File.write(root + "/two/b.txt", "b\n")
+second = Worktree.of(two).or_panic.commit("from two").or_panic
+push(two, "origin", main.call(two), false, "Ada").or_panic
+File.write(root + "/one/c.txt", "c\n")
+mine = tree.commit("from one").or_panic
+raise "overwrote" unless push(one, "origin", main.call(one), false, "Ada").is_a?(DalError)
+fetch(one, "origin").or_panic
+raise "tracking" unless one.resolve("origin/main").or_panic == second
+tree.merge(second, "origin/main").or_panic
+push(one, "origin", main.call(one), false, "Ada").or_panic
+raise "history" unless Repository.open(root + "/hub").or_panic.log([one.resolve("main").or_panic]).or_panic.size == 8
+
+push(one, "origin", [{"heads/topic", mine.as(String?)}, {"tags/v1", mine.as(String?)}], false, "Ada").or_panic
+raise "force" unless push(one, "origin", [{"heads/topic", commits[0].as(String?)}], false, "Ada").is_a?(DalError) && push(one, "origin", [{"heads/topic", commits[0].as(String?)}], true, "Ada").is_a?(Array(String))
+fetch(two, "origin").or_panic
+raise "tag" unless two.resolve("v1").or_panic == mine
+push(one, "origin", [{"heads/topic", nil.as(String?)}], false, "Ada").or_panic
+raise "pruned" unless fetch(two, "origin").or_panic == ["gone  origin/topic"]
+
+hub = Repository.open(root + "/hub").or_panic
+raise "hidden" unless answer_fetch(hub, "want #{commits[0]}\n").is_a?(DalError) && answer_objects(hub, "#{"0" * 64}\n").is_a?(DalError)
+["update saves/x - #{mine}\n\n", "update heads/x #{mine}\n\n", "nonsense\n\n", "update heads/x - #{mine}", "update ../x - #{mine}\n\n"].each do |bad|
+  raise "accepted #{bad}" unless PushRequest.parse(bad).is_a?(DalError)
+end
+raise "missing objects" unless answer_push(hub, PushRequest.parse("update heads/x - #{"1" * 64}\n\n").or_panic, "x").is_a?(DalError)
+raise "untouched" if hub.refs.table.or_panic["heads/x"]?
+Process.run("rm", ["-rf", root])

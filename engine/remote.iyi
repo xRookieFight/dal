@@ -1,0 +1,175 @@
+module engine/remote
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/http::{HTTP, HTTPError, Response}
+import std/socket::{SocketError}
+import engine/errors::{DalError}
+import engine/objects::{Entry}
+import engine/refs::{RefChange, RefTable, valid_ref?}
+import engine/repository::{Repository}
+import engine/wire::{PushRequest, VERSION, answer_fetch, answer_objects, answer_push, answer_refs}
+import engine/worktree::{Worktree}
+
+# Another repository, reached over HTTP or as a folder on this machine.
+pub class Remote
+  getter url : String
+
+  def initialize(@url : String, @token : String? = nil)
+  end
+
+  def self.host(url : String) : String
+    url.partition("://")[2].partition("/")[0]
+  end
+
+  def self.named(repo : Repository, name : String) : Remote | DalError
+    url = repo.config["remote.#{name}"]? || return DalError.new("no remote called #{name}")
+    Remote.at(url)
+  end
+
+  def self.at(url : String) : Remote
+    Remote.new(url.rstrip('/'), Repository.user_config["token.#{host(url)}"]?)
+  end
+
+  def web? : Bool
+    @url.starts_with?("http://") || @url.starts_with?("https://")
+  end
+
+  private def send(method : String, action : String, body : String = "") : String | DalError
+    headers = {"Content-Type" => "application/x-dal", "User-Agent" => "dal/1"}
+    if token = @token
+      headers["Authorization"] = "Bearer " + token
+    end
+    # a redirect could carry the token to another host, so none are followed
+    answer = HTTP.request(method, "#{@url}/dal/#{action}", headers, body, redirects: 0)
+    case answer
+    in Response
+      return answer.body if answer.status == 200
+      return DalError.new("sign in first: dal login #{@url.partition("://")[0]}://#{Remote.host(@url)}") if answer.status == 401
+      text = answer.header("Content-Type").to_s.starts_with?("text/plain") ? answer.body.strip : ""
+      DalError.new(text.empty? ? "#{@url} answered #{answer.status}" : text)
+    in Cancelled              then DalError.new("cancelled")
+    in SocketError, HTTPError then DalError.new("cannot reach #{@url}: #{answer.message}")
+    end
+  end
+
+  def refs : RefTable | DalError
+    text = web? ? send("GET", "refs")! : answer_refs(Repository.open(@url)!)!
+    version, _, rest = text.partition("\n")
+    return DalError.new("#{@url} is not a dal repository") unless version == VERSION
+    RefTable.parse(rest)
+  end
+
+  def fetch(request : String) : String | DalError
+    web? ? send("POST", "fetch", request) : answer_fetch(Repository.open(@url)!, request)
+  end
+
+  def objects(ids : Array(String)) : String | DalError
+    request = ids.join("\n") + "\n"
+    web? ? send("POST", "objects", request) : answer_objects(Repository.open(@url)!, request)
+  end
+
+  def push(request : String, who : String) : String | DalError
+    web? ? send("POST", "push", request) : answer_push(Repository.open(@url)!, PushRequest.parse(request)!, who)
+  end
+
+  def review(request : String) : String | DalError
+    web? ? send("POST", "review", request) : DalError.new("reviews need a server, this remote is a folder")
+  end
+end
+
+# Lets a partial clone load what it left out.
+pub def connect(repo : Repository) : Nil
+  name = repo.config["partial"]? || return
+  repo.objects.source = ->(ids : Array(String)) {
+    remote = Remote.named(repo, name)
+    remote.is_a?(DalError) ? remote : remote.objects(ids)
+  }
+end
+
+# Brings the branches and tags of a remote here and answers the lines to show.
+pub def fetch(repo : Repository, name : String) : Array(String) | DalError
+  remote = Remote.named(repo, name)!
+  theirs = remote.refs!
+  table = repo.refs.table!
+  want = theirs.all.values.uniq.reject { |id| repo.objects.has?(id) }
+  unless want.empty?
+    have = table.all.values.uniq
+    request = String.build do |io|
+      io << "files tip\n" if repo.config["partial"]?
+      want.each { |id| io << "want " << id << "\n" }
+      have.each { |id| io << "have " << id << "\n" }
+    end
+    repo.objects.receive(remote.fetch(request)!)!
+    # a partial clone knows it has gaps, so only its commits and folders are complete
+    repo.verify(want, have)! unless repo.config["partial"]?
+  end
+  changes = [] of RefChange
+  lines = [] of String
+  theirs.all.each do |ref, id|
+    target = ref.starts_with?("heads/") ? "remotes/#{name}/#{ref.partition("/")[2]}" : ref
+    old = table[target]?
+    next if old == id || (old && ref.starts_with?("tags/"))
+    return DalError.new("the remote sent an invalid ref") unless valid_ref?(target)
+    changes << RefChange.new(target, old, id)
+    lines << "#{old ? old[0, 10] : "new"} to #{id[0, 10]}  #{target.partition("/")[2]}"
+  end
+  table.under("remotes/#{name}/").each do |row|
+    branch = "heads/" + row[0].partition("/")[2].partition("/")[2]
+    next if theirs[branch]?
+    changes << RefChange.new(row[0], row[1], nil)
+    lines << "gone  #{row[0].partition("/")[2]}"
+  end
+  repo.refs.update(changes, "fetch", "fetch #{name}")! unless changes.empty?
+  lines
+end
+
+# Builds the body of a push for the given ref changes.
+pub def push_request(repo : Repository, changes : Array(RefChange), options : Hash(String, String), have : Array(String)) : String | DalError
+  ids = repo.missing(changes.compact_map(&.new), have)!
+  String.build do |io|
+    changes.each { |change| io << "update " << change.name << " " << (change.old || "-") << " " << (change.new || "-") << "\n" }
+    options.each { |key, value| io << "option " << key << " " << value << "\n" }
+    io << "\n"
+    io << repo.objects.bundle(ids)! unless ids.empty?
+  end
+end
+
+pub def push(repo : Repository, name : String, refs : Array({String, String?}), force : Bool, who : String) : Array(String) | DalError
+  remote = Remote.named(repo, name)!
+  theirs = remote.refs!
+  changes = [] of RefChange
+  refs.each { |pair| changes << RefChange.new(pair[0], theirs[pair[0]]?, pair[1]) unless theirs[pair[0]]? == pair[1] }
+  return [] of String if changes.empty?
+  options = force ? {"force" => "yes"} : {} of String => String
+  remote.push(push_request(repo, changes, options, theirs.all.values)!, who)!
+  seen = [] of RefChange
+  table = repo.refs.table!
+  changes.each do |change|
+    next unless change.name.starts_with?("heads/")
+    local = "remotes/#{name}/#{change.name.partition("/")[2]}"
+    seen << RefChange.new(local, table[local]?, change.new) unless table[local]? == change.new
+  end
+  repo.refs.update(seen, who, "push #{name}")! unless seen.empty?
+  changes.map { |change| "#{(change.old || "new")[0, 10]} to #{(change.new || "gone")[0, 10]}  #{change.name.partition("/")[2]}" }
+end
+
+# Copies a repository into a new folder. Old file contents stay behind unless everything is asked for.
+pub def clone(url : String, path : String, everything : Bool = false) : Repository | DalError
+  return DalError.new("#{path} already exists and is not empty") if File.exists?(path) && !(Dir.exists?(path) && Dir.empty?(path))
+  remote = Remote.at(url)
+  head = remote.refs!.head
+  Dir.mkdir_p(path)
+  repo = Repository.init(path)!
+  repo.config.set("remote.origin", remote.url)!
+  repo.config.set("partial", "origin")! unless everything
+  connect(repo)
+  fetch(repo, "origin")!
+  branch = head.starts_with?("heads/") ? head : "heads/main"
+  tip = repo.refs.table!["remotes/origin/#{branch.partition("/")[2]}"]?
+  changes = tip ? [RefChange.new(branch, nil, tip)] : [] of RefChange
+  repo.refs.update(changes, "clone", "clone #{remote.url}", branch)!
+  Worktree.of(repo)!.replace({} of String => Entry, repo.files_of(tip)!)!
+  repo
+end

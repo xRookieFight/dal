@@ -23,6 +23,8 @@ WINDOW    =       8
 DEPTH     =      40
 MAX_DELTA = 4194304
 
+MAX_LOADED = 536870912_i64
+
 pub struct Stored
   getter kind : Int32
   getter delta : Bool
@@ -110,6 +112,16 @@ pub class PackBuilder
 
   def initialize(count : Int32)
     @io << MAGIC << varint(count.to_i64)
+  end
+
+  # Where the next object will start.
+  def size : Int32
+    @io.bytesize
+  end
+
+  # Takes a stored form as it is, which costs a copy and nothing else.
+  def copy(bytes : String) : Nil
+    @io << bytes
   end
 
   def add(id : String, object : RawObject) : Nil
@@ -234,6 +246,8 @@ end
 pub class Pack
   getter path : String
   getter count : Int32
+  @data : String? = nil
+  @reads = 0
 
   def initialize(@path : String, @index : String, @count : Int32)
     @size = File.size(@path)
@@ -295,30 +309,56 @@ pub class Pack
     found
   end
 
-  private def stored(file : IyiIO, offset : Int64) : Stored | DalError
-    # the longest header is a tag, two varints and a base id
+  # A few reads go to the file by range. A caller that keeps reading gets the whole pack in memory.
+  private def range(offset : Int64, count : Int64) : String
+    if data = @data
+      return data[offset.to_i32, count.to_i32]
+    end
+    @reads += 1
+    if @reads > 16 && @size <= MAX_LOADED
+      data = File.read(@path)
+      @data = data
+      return data[offset.to_i32, count.to_i32]
+    end
+    file = File.open(@path, "r", 64)
+    defer file.close
     file.seek(offset)
-    head = Reader.new(file.read_bytes((@size - offset < 64 ? @size - offset : 64_i64).to_i32))
+    file.read_bytes(count.to_i32)
+  end
+
+  private def bytes_at(offset : Int64) : String | DalError
+    # the longest header is a tag, two varints and a base id
+    guess = @size - offset < 4096 ? @size - offset : 4096_i64
+    piece = range(offset, guess)
+    head = Reader.new(piece)
     tag = head.byte!
     head.varint!
     count = head.varint!
     total = head.at + (tag & DELTA == 0 ? 0 : 32) + count
     return DalError.new("damaged pack: #{@path}") if offset + total > @size
-    file.seek(offset)
-    read_stored(Reader.new(file.read_bytes(total.to_i32)))
+    total <= guess ? piece[0, total.to_i32] : range(offset, total)
+  end
+
+  # The stored form as it is in the pack, with the base it needs or an empty string.
+  def raw(id : String) : {String, String} | DalError
+    offset = find(id) || return DalError.new("object not found: #{id}")
+    bytes = bytes_at(offset)!
+    head = Reader.new(bytes)
+    tag = head.byte!
+    head.varint!
+    head.varint!
+    {bytes, tag & DELTA == 0 ? "" : head.id!}
   end
 
   def read(id : String) : RawObject | DalError
     offset = find(id) || return DalError.new("object not found: #{id}")
-    file = File.open(@path, "r")
-    defer file.close
     deltas = [] of String
-    stored = stored(file, offset)!
+    stored = read_stored(Reader.new(bytes_at(offset)!))!
     while stored.delta
       deltas << stored.body
       return DalError.new("delta chain is too long") if deltas.size > 1000
       offset = find(stored.base) || return DalError.new("damaged pack: #{@path}")
-      stored = stored(file, offset)!
+      stored = read_stored(Reader.new(bytes_at(offset)!))!
     end
     body = stored.body
     while delta = deltas.pop?

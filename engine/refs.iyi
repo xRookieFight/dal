@@ -15,7 +15,7 @@ pub def valid_ref?(name : String) : Bool
     return false if b <= 32_u8 || b == 127_u8 || BANNED.byte_index(name[i, 1])
   end
   parts = name.split('/')
-  return false unless parts.size >= 2 && ["heads", "tags", "remotes"].includes?(parts[0])
+  return false unless parts.size >= 2 && ["heads", "tags", "remotes", "saves", "reviews"].includes?(parts[0])
   parts.all? { |part| !part.empty? && !part.starts_with?(".") && !part.starts_with?("-") && !part.ends_with?(".") }
 end
 

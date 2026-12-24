@@ -1,0 +1,470 @@
+module engine/worktree
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/parallel
+import std/random::{Random}
+import std/time::{Time}
+import engine/bytes::{id?}
+import engine/diff::{FileChange, FileDiff, compare_files, diff_texts}
+import engine/errors::{DalError}
+import engine/ignore::{IgnoreRules}
+import engine/merge::{merge_commits, merge_files}
+import engine/objects::{Entry, FILE, object_id, safe_name?}
+import engine/pack::{store_form}
+import engine/refs::{RefChange, RefTable}
+import engine/repository::{Repository}
+
+struct Cached
+  getter size : Int64
+  getter time : Int64
+  getter type : Int32
+  getter id : String
+
+  def initialize(@size : Int64, @time : Int64, @type : Int32, @id : String)
+  end
+end
+
+# The id of a file on disk, and its stored form if that is asked for.
+def digest_file(full : String, store : Bool) : {String, String}
+  data = File.symlink?(full) ? File.readlink(full) : (File.file?(full) ? File.read(full) : "")
+  {object_id(FILE, data), store ? store_form(FILE, data) : ""}
+end
+
+# A merge that stopped on conflicts and waits for a commit.
+pub struct PendingMerge
+  getter theirs : String
+  getter conflicts : Array(String)
+  getter message : String
+
+  def initialize(@theirs : String, @conflicts : Array(String), @message : String)
+  end
+end
+
+pub class Worktree
+  getter repo : Repository
+  getter root : String
+  @cache = {} of String => Cached
+
+  def initialize(@repo : Repository, @root : String)
+    load
+  end
+
+  def self.of(repo : Repository) : Worktree | DalError
+    root = repo.root
+    root ? Worktree.new(repo, root) : DalError.new("this repository has no working tree")
+  end
+
+  private def load : Nil
+    file = @repo.path + "/state"
+    return unless File.exists?(file)
+    File.read(file).split('\n').each do |line|
+      cells = line.split('\t', 5)
+      next if cells.size != 5 || !id?(cells[3])
+      size = cells[0].to_i64? || next
+      time = cells[1].to_i64? || next
+      @cache[cells[4]] = Cached.new(size, time, cells[2].to_i? || next, cells[3])
+    end
+  end
+
+  # A file touched in the second the scan began may change again within that second and look the
+  # same, so it is not remembered.
+  private def save(started : Int64) : Nil
+    @cache.keys.each { |path| @cache.delete(path) if @cache[path].time >= started }
+    text = String.build do |io|
+      @cache.each { |path, item| io << item.size << "\t" << item.time << "\t" << item.type << "\t" << item.id << "\t" << path << "\n" unless path.includes?("\n") }
+    end
+    temporary = "#{@repo.path}/state-#{Random::Secure.hex(6)}"
+    File.write(temporary, text)
+    File.rename(temporary, @repo.path + "/state")
+  end
+
+  # Contents of a file as they would be stored, following no links.
+  def read(path : String) : String?
+    full = @root + "/" + path
+    info = File.info?(full, follow_symlinks: false)
+    return nil unless info
+    return File.readlink(full) if info.symlink?
+    info.file? ? File.read(full) : nil
+  end
+
+  # The entry for a file, with an empty id when its contents have to be read first.
+  private def measure(path : String, info : File::Info) : Entry
+    known = @cache[path]?
+    type = info.symlink? ? 3 : (info.permissions.owner_execute? ? 2 : 1)
+    if known && known.size == info.size && known.time == info.modification_time && known.type == type
+      return Entry.new(type, "", known.id)
+    end
+    @cache[path] = Cached.new(info.size, info.modification_time, type, "")
+    Entry.new(type, "", "")
+  end
+
+  # Reads files on every core. With store their contents go into the repository on the way.
+  private def digest(paths : Array(String), store : Bool) : Array(String)
+    root = @root
+    done = paths.map_parallel { |path| digest_file(root + "/" + path, store) }
+    done.each { |pair| @repo.objects.put(pair[0], pair[1]) } if store
+    done.map { |pair| pair[0] }
+  end
+
+  # Every file here that is tracked or not ignored.
+  def files(tracked : Hash(String, Entry), store : Bool = false) : Hash(String, Entry) | DalError
+    found = {} of String => Entry
+    folders = Set(String).new
+    tracked.each_key do |path|
+      at = path.index("/")
+      while at
+        folders.add(path[0, at])
+        at = path.index("/", at + 1)
+      end
+    end
+    rules = IgnoreRules.new
+    exclude = @repo.path + "/exclude"
+    rules.add(File.read(exclude)) if File.exists?(exclude)
+    started = Time.utc.to_unix
+    walk("", rules, tracked, folders, found)!
+    stale = found.keys.select { |path| found[path].id.empty? }
+    digest(stale, store).each_with_index do |id, i|
+      item = @cache[stale[i]]
+      @cache[stale[i]] = Cached.new(item.size, item.time, item.type, id)
+      found[stale[i]] = Entry.new(item.type, "", id)
+    end
+    @cache.keys.each { |path| @cache.delete(path) unless found.has_key?(path) }
+    save(started)
+    found
+  end
+
+  private def walk(folder : String, rules : IgnoreRules, tracked : Hash(String, Entry), folders : Set(String), found : Hash(String, Entry)) : Nil | DalError
+    ignore = "#{@root}/#{folder}.dalignore"
+    rules.add(File.read(ignore), folder) if File.file?(ignore)
+    Dir.children(folder.empty? ? @root : "#{@root}/#{folder}").sorted.each do |name|
+      next if name == ".dal"
+      path = folder + name
+      info = File.info?("#{@root}/#{path}", follow_symlinks: false)
+      next unless info
+      if info.directory?
+        next if rules.ignored?(path, true) && !folders.includes?(path)
+        # a repository inside this one keeps its own history
+        next if File.exists?("#{@root}/#{path}/.dal/format")
+        walk(path + "/", rules, tracked, folders, found)!
+      elsif info.file? || info.symlink?
+        next if rules.ignored?(path, false) && !tracked.has_key?(path)
+        return DalError.new("this name cannot be stored: #{path}") unless safe_name?(name)
+        found[path] = measure(path, info)
+      end
+    end
+    nil
+  end
+
+  def head_files : Hash(String, Entry) | DalError
+    @repo.files_of(@repo.refs.table!.commit)
+  end
+
+  def status : Array(FileChange) | DalError
+    head = head_files!
+    compare_files(head, files(head)!)
+  end
+
+  def diff(change : FileChange, context : Int32 = 3) : FileDiff | DalError
+    old = change.old
+    diff_texts(change, old ? @repo.objects.file(old.id)! : "", change.new ? read(change.path) || "" : "", context)
+  end
+
+  private def inside?(path : String, scopes : Array(String)) : Bool
+    scopes.empty? || scopes.any? { |scope| scope.empty? || path == scope || path.starts_with?(scope + "/") }
+  end
+
+  # Stores the chosen files on top of the given ones and answers the new root folder.
+  private def capture(head : Hash(String, Entry), scopes : Array(String)) : String | DalError
+    now = files(head, store: scopes.empty?)!
+    result = {} of String => Entry
+    head.each { |path, entry| result[path] = entry unless inside?(path, scopes) }
+    now.each { |path, entry| result[path] = entry if inside?(path, scopes) }
+    # an earlier status may have read a file without storing it, and since a file can change
+    # between two reads, the id comes from the read that stores it
+    absent = result.keys.select { |path| !result[path].same?(head[path]?) && !@repo.objects.has?(result[path].id) }
+    digest(absent, true).each_with_index { |id, i| result[absent[i]] = Entry.new(result[absent[i]].type, "", id) }
+    result.each_key do |path|
+      at = path.index("/")
+      while at
+        return DalError.new("#{path[0, at]} became a folder, commit both together") if result.has_key?(path[0, at])
+        at = path.index("/", at + 1)
+      end
+    end
+    @repo.write_folder(result)
+  end
+
+  def pending : PendingMerge?
+    file = @repo.path + "/merge"
+    return nil unless File.exists?(file)
+    head, _, message = File.read(file).partition("\n\n")
+    lines = head.split('\n')
+    PendingMerge.new(lines[0], lines.skip(1), message)
+  end
+
+  private def pending=(merge : PendingMerge?) : PendingMerge?
+    file = @repo.path + "/merge"
+    if merge
+      File.write(file, ([merge.theirs] + merge.conflicts).join("\n") + "\n\n" + merge.message)
+    elsif File.exists?(file)
+      File.delete(file)
+    end
+    merge
+  end
+
+  # Conflicted files that still hold markers.
+  def unresolved : Array(String)
+    merge = pending
+    return [] of String unless merge
+    merge.conflicts.select do |path|
+      text = read(path) || ""
+      ("\n" + text).includes?("\n<<<<<<< ") && ("\n" + text).includes?("\n>>>>>>> ")
+    end
+  end
+
+  def commit(message : String, scopes : Array(String) = [] of String, amend : Bool = false) : String | DalError
+    me = @repo.identity!
+    table = @repo.refs.table!
+    tip = table.commit
+    merge = pending
+    return DalError.new("a merge has to be committed as a whole") if merge && (amend || !scopes.empty?)
+    left = unresolved
+    return DalError.new("unresolved conflicts: #{left.join(", ")}") unless left.empty?
+    last = tip ? @repo.objects.commit(tip)! : nil
+    return DalError.new("no commit to amend") if amend && last.nil?
+    message = merge.message if merge && message.strip.empty?
+    message = last.message if amend && last && message.strip.empty?
+    return DalError.new("a commit needs a message") if message.strip.empty?
+    id = ""
+    @repo.objects.batch do
+      folder = capture(@repo.files_of(tip)!, scopes)!
+      if amend && last
+        id = @repo.write_commit(folder, last.parents, last.author, message, me, last.change)
+      else
+        return DalError.new("nothing to commit") if merge.nil? && (last ? last.folder == folder : folder == @repo.write_folder({} of String => Entry))
+        parents = tip ? [tip] : [] of String
+        parents << merge.theirs if merge
+        id = @repo.write_commit(folder, parents, me, message)
+      end
+    end
+    move(table, id, me.label, "#{amend ? "amend" : "commit"} #{message.partition("\n")[0]}")!
+    self.pending = nil
+    id
+  end
+
+  # Moves the current branch, or the bare head when no branch is checked out.
+  private def move(table : RefTable, id : String, who : String, what : String) : RefTable | DalError
+    return @repo.refs.update([] of RefChange, who, what, id) if id?(table.head)
+    @repo.refs.update([RefChange.new(table.head, table[table.head]?, id)], who, what)
+  end
+
+  # Turns the files here from one state into another. Refuses before touching anything if a file
+  # that has to change holds work that is in neither state.
+  def replace(from : Hash(String, Entry), to : Hash(String, Entry), force : Bool = false) : Nil | DalError
+    now = files(from)!
+    changed = compare_files(from, to).flat_map { |change| [change.path, change.from] }.uniq
+    changed = (compare_files(now, to).flat_map { |change| [change.path, change.from] } + changed).uniq if force
+    unless force
+      blocked = changed.select do |path|
+        here = now[path]?
+        if here.nil? && (text = read(path))
+          # an ignored file is not in the scan but would still be overwritten
+          info = File.info(@root + "/" + path, follow_symlinks: false)
+          here = Entry.new(info.symlink? ? 3 : (info.permissions.owner_execute? ? 2 : 1), "", object_id(FILE, text))
+        end
+        !(same?(here, from[path]?) || same?(here, to[path]?))
+      end
+      return DalError.new("these files have changes that would be lost: #{blocked.sorted.join(", ")}") unless blocked.empty?
+    end
+    @repo.objects.need(changed.compact_map { |path| to[path]? }.map(&.id))!
+    changed.each { |path| remove(path) unless to.has_key?(path) }
+    changed.each do |path|
+      if entry = to[path]?
+        write(path, entry)! unless same?(now[path]?, entry) && read(path)
+      end
+    end
+    files(to)!
+    nil
+  end
+
+  private def same?(a : Entry?, b : Entry?) : Bool
+    a.nil? ? b.nil? : a.same?(b)
+  end
+
+  # Links count as existing even when their target is gone.
+  private def present?(full : String) : File::Info?
+    File.info?(full, follow_symlinks: false)
+  end
+
+  private def remove(path : String) : Nil
+    return unless plain_parents?(path)
+    full = @root + "/" + path
+    info = present?(full)
+    File.delete(full) if info && !info.directory?
+    folder = path
+    while at = folder.rindex("/")
+      folder = folder[0, at]
+      break unless Dir.exists?(@root + "/" + folder) && Dir.empty?(@root + "/" + folder)
+      Dir.delete(@root + "/" + folder)
+    end
+  end
+
+  # Writing through a link in the path would land outside the working tree.
+  private def plain_parents?(path : String) : Bool
+    at = path.index("/")
+    while at
+      info = present?(@root + "/" + path[0, at])
+      return false if info && !info.directory?
+      at = path.index("/", at + 1)
+    end
+    true
+  end
+
+  private def write(path : String, entry : Entry) : Nil | DalError
+    return DalError.new("#{path} is behind a file or a link") unless plain_parents?(path)
+    full = @root + "/" + path
+    data = @repo.objects.file(entry.id)!
+    Dir.mkdir_p(File.dirname(full))
+    info = present?(full)
+    return DalError.new("a folder is in the way: #{path}") if info && info.directory?
+    temporary = "#{File.dirname(full)}/.dal-#{Random::Secure.hex(6)}"
+    if entry.link?
+      File.symlink(data, temporary)
+    else
+      File.write(temporary, data)
+      File.chmod(temporary, 0o755) if entry.executable?
+    end
+    File.rename(temporary, full)
+    nil
+  end
+
+  def switch(head : String, what : String) : Nil | DalError
+    return DalError.new("finish or abort the merge first") if pending
+    table = @repo.refs.table!
+    target = id?(head) ? head : (table[head]? || return DalError.new("no such branch: #{head.partition("/")[2]}"))
+    replace(@repo.files_of(table.commit)!, @repo.files_of(target)!)!
+    @repo.refs.update([] of RefChange, who, what, head)!
+    nil
+  end
+
+  private def who : String
+    me = @repo.identity
+    me.is_a?(DalError) ? "unknown" : me.label
+  end
+
+  # Keeps uncommitted work under a hidden ref before a command throws it away, so undo can bring it back.
+  private def keep(what : String) : Nil | DalError
+    table = @repo.refs.table!
+    head = @repo.files_of(table.commit)!
+    return nil if compare_files(head, files(head)!).empty?
+    tip = table.commit
+    me = Repository.person("dal", "")
+    id = @repo.write_commit(capture(head, [] of String)!, tip ? [tip] : [] of String, me, "Saved before #{what}")
+    @repo.refs.update([RefChange.new("saves/last", table["saves/last"]?, id)], who, what)!
+    nil
+  end
+
+  # Puts files back to how they are in a commit.
+  def restore(commit : String, scopes : Array(String)) : Int32 | DalError
+    head = head_files!
+    now = files(head)!
+    wanted = @repo.files_of(commit)!
+    target = {} of String => Entry
+    now.each { |path, entry| target[path] = entry unless inside?(path, scopes) }
+    wanted.each { |path, entry| target[path] = entry if inside?(path, scopes) }
+    count = compare_files(now, target).size
+    keep("restore")! if count > 0
+    replace(now, target, force: true)!
+    count
+  end
+
+  # Answers the new commit, or nil when conflicts were left in the files.
+  def merge(theirs : String, name : String) : String? | DalError
+    return DalError.new("finish or abort the merge first") if pending
+    me = @repo.identity!
+    table = @repo.refs.table!
+    ours = table.commit
+    old = @repo.files_of(ours)!
+    what = "merge #{name}"
+    if ours.nil? || @repo.ancestor?(ours, theirs)!
+      replace(old, @repo.files_of(theirs)!)!
+      move(table, theirs, me.label, what)!
+      return theirs
+    end
+    return ours if @repo.ancestor?(theirs, ours)!
+    return DalError.new("commit your changes before merging") unless status!.empty?
+    result = merge_commits(@repo, ours, theirs, table.branch || "ours", name)!
+    replace(old, result.merged.files)!
+    message = "Merge #{name}"
+    unless result.merged.conflicts.empty?
+      self.pending = PendingMerge.new(theirs, result.merged.conflicts, message)
+      return nil
+    end
+    id = @repo.write_commit(@repo.write_folder(result.merged.files), [ours, theirs], me, message)
+    move(table, id, me.label, what)!
+    id
+  end
+
+  def abort : Nil | DalError
+    return DalError.new("no merge to abort") unless pending
+    head = head_files!
+    keep("abort merge")!
+    replace(head, head, force: true)!
+    self.pending = nil
+    nil
+  end
+
+  # Applies what one commit changed on top of the current branch, or takes it back out.
+  def pick(id : String, reverse : Bool = false) : String | DalError
+    return DalError.new("finish or abort the merge first") if pending
+    me = @repo.identity!
+    return DalError.new("commit your changes first") unless status!.empty?
+    commit = @repo.objects.commit(id)!
+    return DalError.new("a merge has more than one parent to compare with") if commit.parents.size > 1
+    table = @repo.refs.table!
+    tip = table.commit || return DalError.new("no commits yet")
+    before = @repo.files_of(commit.parents.first?)!
+    after = @repo.files_of(id)!
+    head = head_files!
+    merged = merge_files(@repo, reverse ? after : before, head, reverse ? before : after, "ours", id[0, 10])!
+    return DalError.new("conflicts in #{merged.conflicts.join(", ")}") unless merged.conflicts.empty?
+    folder = @repo.write_folder(merged.files)
+    return DalError.new("nothing to change") if folder == @repo.objects.commit(tip)!.folder
+    replace(head, merged.files)!
+    if reverse
+      made = @repo.write_commit(folder, [tip], me, "Revert \"#{commit.title}\"\n\nThis reverts commit #{id}.")
+    else
+      made = @repo.write_commit(folder, [tip], commit.author, commit.message, me, commit.change)
+    end
+    move(table, made, me.label, "#{reverse ? "revert" : "pick"} #{commit.title}")!
+    made
+  end
+
+  # Takes back the last operation. Undoing a commit keeps its files as uncommitted changes.
+  def undo : String | DalError
+    return DalError.new("finish or abort the merge first") if pending
+    before = @repo.refs.table!.commit
+    operation = @repo.refs.undo(who)!
+    after = @repo.refs.table!.commit
+    if saved = operation.changes.find { |change| change.name == "saves/last" }
+      work = @repo.files_of(saved.new)!
+      # work done since then stays when it does not touch the saved files
+      moved = replace(@repo.files_of(after)!, work)
+      if moved.is_a?(DalError)
+        @repo.refs.update(operation.changes, operation.who, operation.what)!
+        return moved
+      end
+      return operation.what
+    end
+    committed = operation.what.starts_with?("commit ") || operation.what.starts_with?("amend ")
+    unless committed || before == after
+      moved = replace(@repo.files_of(before)!, @repo.files_of(after)!)
+      if moved.is_a?(DalError)
+        @repo.refs.update(operation.changes, operation.who, operation.what, operation.head[1])!
+        return moved
+      end
+    end
+    operation.what
+  end
+end

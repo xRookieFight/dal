@@ -1,0 +1,112 @@
+module engine/wire
+
+import std/text
+import engine/bytes::{id?}
+import engine/errors::{DalError}
+import engine/refs::{RefChange, RefTable, valid_ref?}
+import engine/repository::{Repository}
+
+# The server side of the protocol, free of HTTP so a local path can be used as a remote too.
+# Requests are lines of text, followed by an empty line and a pack where one is sent.
+
+pub VERSION = "dal 1"
+
+pub def shared?(name : String) : Bool
+  name.starts_with?("heads/") || name.starts_with?("tags/")
+end
+
+pub def answer_refs(repo : Repository) : String | DalError
+  table = repo.refs.table!
+  shown = {} of String => String
+  table.all.each { |name, id| shown[name] = id if shared?(name) }
+  VERSION + "\n" + RefTable.new(table.head, shown).encode
+end
+
+# Lines of `want ID` and `have ID`, and `files tip` to leave out contents only old commits use.
+pub def answer_fetch(repo : Repository, request : String) : String | DalError
+  want = [] of String
+  have = [] of String
+  tip = false
+  request.split('\n').each do |line|
+    word, _, id = line.partition(" ")
+    if line == "files tip"
+      tip = true
+    elsif word == "want" && id?(id)
+      want << id
+    elsif word == "have" && id?(id)
+      have << id
+    elsif !line.empty?
+      return DalError.new("invalid fetch request")
+    end
+  end
+  open = Set(String).new
+  repo.refs.table!.all.each { |name, id| open.add(id) if shared?(name) || name.starts_with?("reviews/") }
+  want.each { |id| return DalError.new("not offered here: #{id}") unless open.includes?(id) }
+  repo.objects.bundle(repo.missing(want, have, tip)!)
+end
+
+# One id per line. Only file contents are given, which is all a partial clone lacks.
+pub def answer_objects(repo : Repository, request : String) : String | DalError
+  ids = request.split('\n').reject(&.empty?)
+  return DalError.new("too many objects in one request") if ids.size > 1000000
+  ids.each { |id| return DalError.new("object not found: #{id}") unless repo.objects.has?(id) }
+  repo.objects.bundle(ids)
+end
+
+pub class PushRequest
+  getter changes : Array(RefChange)
+  getter options : Hash(String, String)
+  getter pack : String
+
+  def initialize(@changes : Array(RefChange), @options : Hash(String, String), @pack : String)
+  end
+
+  # Lines of `update NAME OLD NEW` with a dash for no value, and `option NAME VALUE`.
+  def self.parse(request : String) : PushRequest | DalError
+    stop = request.byte_index("\n\n") || return DalError.new("invalid push request")
+    changes = [] of RefChange
+    options = {} of String => String
+    request[0, stop].split('\n').each do |line|
+      cells = line.split(' ', 4)
+      if cells.size == 4 && cells[0] == "update"
+        return DalError.new("this ref cannot be pushed: #{cells[1]}") unless valid_ref?(cells[1]) && shared?(cells[1])
+        return DalError.new("invalid push request") unless [cells[2], cells[3]].all? { |id| id == "-" || id?(id) }
+        return DalError.new("a ref appears twice") if changes.any? { |change| change.name == cells[1] }
+        changes << RefChange.new(cells[1], cells[2] == "-" ? nil : cells[2], cells[3] == "-" ? nil : cells[3])
+      elsif cells.size >= 3 && cells[0] == "option"
+        options[cells[1]] = cells.skip(2).join(" ")
+      else
+        return DalError.new("invalid push request")
+      end
+    end
+    PushRequest.new(changes, options, request[stop + 2, request.bytesize - stop - 2])
+  end
+end
+
+# Takes in the pack and makes sure the new commits are complete before anything points at them.
+pub def admit(repo : Repository, pack : String, tips : Array(String)) : Nil | DalError
+  repo.objects.receive(pack)! unless pack.empty?
+  trusted = repo.refs.table!.all.values.uniq
+  repo.verify(tips, trusted)!
+  nil
+end
+
+pub def answer_push(repo : Repository, request : PushRequest, who : String) : String | DalError
+  return DalError.new("nothing to push") if request.changes.empty?
+  admit(repo, request.pack, request.changes.compact_map(&.new))!
+  force = request.options["force"]? == "yes"
+  request.changes.each do |change|
+    old = change.old
+    new = change.new
+    next unless old && new && !force && change.name.starts_with?("heads/")
+    unless repo.objects.has?(old) && repo.ancestor?(old, new)!
+      return DalError.new("#{change.name.partition("/")[2]} has commits you do not have, fetch and merge them first")
+    end
+  end
+  table = repo.refs.table!
+  # the first branch pushed to an empty repository becomes the default one
+  first = request.changes.find { |change| change.name.starts_with?("heads/") && !change.new.nil? }
+  head = table.all.keys.none? { |name| name.starts_with?("heads/") } && first ? first.name : nil
+  repo.refs.update(request.changes, who, "push #{request.changes.map(&.name).join(" ")}", head)!
+  "ok\n"
+end

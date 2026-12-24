@@ -1,0 +1,102 @@
+module engine/ignore
+
+import std/text
+
+struct Rule
+  getter pattern : String
+  # Folder of the ignore file, empty or ending in a slash.
+  getter base : String
+  getter keep : Bool
+  getter folder_only : Bool
+  getter anchored : Bool
+
+  def initialize(@pattern : String, @base : String, @keep : Bool, @folder_only : Bool, @anchored : Bool)
+  end
+end
+
+# Matches one path against a pattern. A star stays inside a path part and two stars cross them.
+pub def wildcard?(pattern : String, text : String, p : Int32 = 0, t : Int32 = 0) : Bool
+  while p < pattern.bytesize
+    c = pattern.byte_at(p)
+    if c == 42_u8
+      if p + 1 < pattern.bytesize && pattern.byte_at(p + 1) == 42_u8
+        rest = p + 2
+        # a/**/b also matches a/b
+        return true if rest < pattern.bytesize && pattern.byte_at(rest) == 47_u8 && wildcard?(pattern, text, rest + 1, t)
+        while t <= text.bytesize
+          return true if wildcard?(pattern, text, rest, t)
+          t += 1
+        end
+        return false
+      end
+      loop do
+        return true if wildcard?(pattern, text, p + 1, t)
+        return false if t >= text.bytesize || text.byte_at(t) == 47_u8
+        t += 1
+      end
+    end
+    return false if t >= text.bytesize
+    b = text.byte_at(t)
+    if c == 63_u8
+      return false if b == 47_u8
+    elsif c == 91_u8 && (stop = pattern.byte_index("]", p + 2))
+      return false if b == 47_u8 || !in_set?(pattern[p + 1, stop - p - 1], b)
+      p = stop
+    else
+      if c == 92_u8 && p + 1 < pattern.bytesize
+        p += 1
+        c = pattern.byte_at(p)
+      end
+      return false unless c == b
+    end
+    p += 1
+    t += 1
+  end
+  t == text.bytesize
+end
+
+def in_set?(set : String, b : UInt8) : Bool
+  negated = set.starts_with?("!") || set.starts_with?("^")
+  i = negated ? 1 : 0
+  found = false
+  while i < set.bytesize
+    if i + 2 < set.bytesize && set.byte_at(i + 1) == 45_u8
+      found = true if set.byte_at(i) <= b && b <= set.byte_at(i + 2)
+      i += 3
+    else
+      found = true if set.byte_at(i) == b
+      i += 1
+    end
+  end
+  found != negated
+end
+
+# The rules of every .dalignore seen so far. Later rules win, and ! keeps a file.
+pub class IgnoreRules
+  @rules = [] of Rule
+
+  def add(text : String, base : String = "") : Nil
+    text.split('\n').each do |raw|
+      line = raw.chomp('\r').rstrip
+      next if line.empty? || line.starts_with?("#")
+      keep = line.starts_with?("!")
+      line = line[1, line.bytesize - 1] if keep
+      folder_only = line.ends_with?("/")
+      line = line.rstrip('/')
+      anchored = line.includes?("/")
+      line = line.lstrip('/')
+      @rules << Rule.new(line, base, keep, folder_only, anchored) unless line.empty?
+    end
+  end
+
+  def ignored?(path : String, folder : Bool) : Bool
+    name = path[(path.rindex("/") || -1) + 1, path.bytesize]
+    @rules.reverse_each do |rule|
+      next if rule.folder_only && !folder
+      next unless path.starts_with?(rule.base)
+      target = rule.anchored ? path[rule.base.bytesize, path.bytesize - rule.base.bytesize] : name
+      return !rule.keep if wildcard?(rule.pattern, target)
+    end
+    false
+  end
+end

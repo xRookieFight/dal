@@ -9,7 +9,7 @@ import std/time::{Time}
 import engine/bytes::{id?}
 import engine/config::{Config}
 import engine/errors::{DalError}
-import engine/objects::{Commit, Entry, Person, COMMIT, FILE, FOLDER, encode_folder}
+import engine/objects::{Commit, Entry, Person, COMMIT, FILE, FOLDER, encode_folder, object_id}
 import engine/refs::{RefStore, RefTable, valid_ref?}
 import engine/store::{ObjectStore}
 
@@ -244,8 +244,9 @@ pub class Repository
     @objects.write(COMMIT, Commit.new(folder, parents, change, author, committer, message.strip + "\n").encode)
   end
 
-  # Objects a receiver needs for the wanted commits when it already has the others.
-  def missing(want : Array(String), have : Array(String)) : Array(String) | DalError
+  # Objects a receiver needs for the wanted commits when it already has the others. With tip only,
+  # file contents that no wanted commit still uses are left out.
+  def missing(want : Array(String), have : Array(String), tip : Bool = false) : Array(String) | DalError
     known = have.select { |id| @objects.has?(id) }
     seen = Set(String).new
     known.each { |id| mark(@objects.commit(id)!.folder, seen)! }
@@ -257,7 +258,10 @@ pub class Repository
     end
     # grouped by path, so versions of one file end up next to each other in the pack
     rows = [] of {String, String}
-    roots.each { |folder| gather(folder, "", seen, rows)! }
+    if tip
+      want.each { |id| gather(@objects.commit(id)!.folder, "", seen, rows, true)! }
+    end
+    roots.each { |folder| gather(folder, "", seen, rows, !tip)! }
     found.concat(rows.sorted_by { |row| row[0] }.map { |row| row[1] })
   end
 
@@ -273,13 +277,13 @@ pub class Repository
     nil
   end
 
-  private def gather(folder : String, path : String, seen : Set(String), rows : Array({String, String})) : Nil | DalError
+  private def gather(folder : String, path : String, seen : Set(String), rows : Array({String, String}), files : Bool) : Nil | DalError
     return nil unless seen.add(folder)
     rows << {path, folder}
     @objects.folder(folder)!.each do |entry|
       if entry.folder?
-        gather(entry.id, path + entry.name + "/", seen, rows)!
-      elsif seen.add(entry.id)
+        gather(entry.id, path + entry.name + "/", seen, rows, files)!
+      elsif files && seen.add(entry.id)
         rows << {path + entry.name, entry.id}
       end
     end
@@ -291,14 +295,16 @@ pub class Repository
   def verify(tips : Array(String), trusted : Array(String) = [] of String) : Int32 | DalError
     ids = missing(tips, trusted)!
     ids.each { |id| return DalError.new("missing object: #{id}") unless @objects.has?(id) }
-    folders = Set(String).new
+    ids.size
+  end
+
+  # Reads every object again and compares it with its id.
+  def check : Int32 | DalError
+    ids = living!
     ids.each do |id|
+      next unless @objects.has?(id)
       object = @objects.read(id)!
-      next unless object.kind == FOLDER && folders.add(id)
-      @objects.folder(id)!.each do |entry|
-        child = @objects.read(entry.id)!
-        return DalError.new("folder entry has the wrong kind: #{entry.name}") unless (child.kind == FOLDER) == entry.folder? && child.kind != COMMIT
-      end
+      return DalError.new("damaged object: #{id}") unless object_id(object.kind, object.data) == id
     end
     ids.size
   end

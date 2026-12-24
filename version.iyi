@@ -1,0 +1,3 @@
+module version
+
+pub VERSION = "0.1.0"

@@ -1,0 +1,48 @@
+module tests/cli_test
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
+
+root = Dir.tempdir + "/dal-cli-" + Random::Secure.hex(8)
+Dir.mkdir_p(root)
+built = Process.run("iyi", ["build", "cmd/dal.iyi", "-o", root + "/dal"])
+raise "build failed" unless built.is_a?(ProcessResult) && built.success?
+
+# Answers the output of a command line and checks how it ended.
+def sh(root : String, line : String, good : Bool = true) : String
+  setup = "cd #{root} && export XDG_CONFIG_HOME=#{root}/config DAL_NAME=Ada DAL_EMAIL=ada@example.com NO_COLOR=1 PATH=#{root}:$PATH && "
+  done = Process.run("sh", ["-c", setup + line + " 2>&1"])
+  raise "could not start sh" unless done.is_a?(ProcessResult)
+  raise "#{line}\n#{done.stdout}" unless done.success? == good
+  done.stdout
+end
+
+sh(root, "mkdir work && cd work && dal init && echo one > a && mkdir sub && echo two > sub/b && dal commit -m First")
+raise "clean" unless sh(root, "cd work && dal status").includes?("Nothing has changed")
+raise "log" unless sh(root, "cd work && dal log").includes?("First")
+
+sh(root, "cd work && echo more >> a && dal amend")
+raise "amend" unless sh(root, "cd work && dal show").includes?("+more")
+sh(root, "cd work && echo gone > a && dal restore a && dal undo")
+raise "undo restore" unless File.read(root + "/work/a") == "gone\n"
+sh(root, "cd work && dal restore .")
+
+# a path counts from the folder the command runs in, even when PWD says something else
+sh(root, "cd work/sub && echo three > b && PWD=/usr dal commit -m Scoped b")
+raise "scope" unless sh(root, "cd work && dal show").includes?("sub/b")
+sh(root, "mkdir other && cd other && PWD=#{root}/work dal init")
+raise "init" unless File.exists?(root + "/other/.dal/format")
+
+sh(root, "cd work && dal switch --new side && echo side > c && dal commit -m Side && dal switch main && dal merge side")
+raise "merge" unless File.read(root + "/work/c") == "side\n"
+raise "operations" unless sh(root, "cd work && dal operations").includes?("merge side")
+sh(root, "dal clone work copy && cd copy && dal check && dal gc && dal check")
+raise "clone" unless File.read(root + "/copy/sub/b") == "three\n"
+
+raise "outside" unless sh(root, "cd work && dal commit -m x ../other", false).includes?("outside the repository")
+raise "unknown" unless sh(root, "cd work && dal nothing", false).includes?("unknown command")
+sh(root, "dal status", false)
+Process.run("rm", ["-rf", root])

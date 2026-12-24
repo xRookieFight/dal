@@ -1,0 +1,464 @@
+module cmd/dal
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/process::{Process, ProcessResult}
+import std/term::{Term}
+import std/time::{Time, Location}
+import engine/diff::{FileDiff, compare_files, diff_file}
+import engine/errors::{DalError}
+import engine/objects::{Person, safe_path?}
+import engine/refs::{RefChange, valid_ref?}
+import engine/remote::{Remote, clone, connect, fetch, push, push_request}
+import engine/repository::{LogEntry, Repository}
+import engine/worktree::{Worktree}
+import version::{VERSION}
+
+USAGE = <<-TEXT
+  dal, a version control system
+
+  Start
+    dal init [PATH] [--bare]          make a new repository
+    dal clone URL [PATH] [--full]     copy one, old file contents are loaded when needed
+
+  Work
+    dal status                        what has changed since the last commit
+    dal diff [REV [REV]] [-- PATH]    show changes line by line
+    dal commit -m TEXT [PATH...]      record everything, or only the given paths
+    dal amend [-m TEXT] [PATH...]     add to the last commit, its change id stays
+    dal undo                          take back the last operation, whatever it was
+    dal restore [--from REV] PATH...  put files back, undo returns what was there
+
+  History
+    dal log [REV] [-n COUNT]          commits, newest first
+    dal show [REV]                    one commit and what it changed
+    dal operations                    everything that moved a branch
+
+  Branches
+    dal branch [NAME [REV]]           list branches, or make one
+    dal branch --delete NAME
+    dal switch NAME [--new]           change branch
+    dal merge REV | --abort
+    dal pick REV                      apply one commit here
+    dal revert REV                    take one commit back out
+    dal tag [NAME [REV]] | --delete NAME
+
+  Share
+    dal remote [NAME URL]             list remotes, or set one
+    dal fetch [REMOTE]
+    dal pull [REMOTE]                 fetch and merge
+    dal push [REMOTE] [REF...] [--force] [--delete]
+    dal review [BRANCH]               send your commits for review, again after an amend
+    dal login URL                     store an access token
+
+  Care
+    dal config [--user] [KEY [VALUE]]
+    dal check                         read every object and verify it
+    dal gc                            pack everything into one file
+  TEXT
+
+# Colors only when someone is looking.
+COLOR = Term.tty?(1) && ENV["NO_COLOR"]?.nil?
+
+def paint(text : String, code : String) : String
+  COLOR ? "\e[#{code}m#{text}\e[0m" : text
+end
+
+class Arguments
+  getter words = [] of String
+  getter paths = [] of String
+  @options = {} of String => String
+
+  # valued names the options that take a value.
+  def initialize(args : Array(String), valued : Array(String), flags : Array(String))
+    rest = false
+    i = 0
+    while i < args.size
+      arg = args[i]
+      if rest
+        @paths << arg
+      elsif arg == "--"
+        rest = true
+      elsif valued.includes?(arg)
+        i += 1
+        fail("#{arg} needs a value") if i >= args.size
+        @options[arg] = args[i]
+      elsif flags.includes?(arg)
+        @options[arg] = ""
+      elsif arg.starts_with?("-") && arg != "-"
+        fail("unknown option #{arg}")
+      else
+        @words << arg
+      end
+      i += 1
+    end
+  end
+
+  def []?(name : String) : String?
+    @options[name]?
+  end
+
+  def flag?(name : String) : Bool
+    @options.has_key?(name)
+  end
+end
+
+def fail(text : String) : NoReturn
+  STDERR.puts "dal: " + text
+  exit(1)
+end
+
+def must(value : T | DalError) : T forall T
+  fail(value.message) if value.is_a?(DalError)
+  value
+end
+
+def here : Repository
+  repo = must(Repository.discover(Dir.current))
+  connect(repo)
+  repo
+end
+
+# Without a base expand_path trusts PWD, and a program that starts dal in another folder may leave
+# that variable behind.
+def absolute(path : String) : String
+  File.expand_path(path, Dir.current)
+end
+
+# A path as typed, seen from the root of the working tree.
+def scope(root : String, path : String) : String
+  full = absolute(path)
+  return "" if full == root
+  fail("#{path} is outside the repository") unless full.starts_with?(root + "/")
+  inner = full[root.bytesize + 1, full.bytesize - root.bytesize - 1]
+  fail("#{path} is not a file dal can track") unless safe_path?(inner)
+  inner
+end
+
+def scopes(tree : Worktree, paths : Array(String)) : Array(String)
+  paths.map { |path| scope(tree.root, path) }
+end
+
+def date(person : Person) : String
+  Time.unix(person.time).in(Location.fixed(person.zone * 60)).to_s("%Y-%m-%d %H:%M %z")
+end
+
+def edit(repo : Repository, text : String) : String
+  editor = ENV["DAL_EDITOR"]? || ENV["EDITOR"]? || fail("give a message with -m, or set EDITOR")
+  file = repo.path + "/message"
+  File.write(file, text + "\n# Lines that start with # are left out.\n")
+  done = Process.run("sh", ["-c", editor + " \"$1\"", "sh", file], capture: false)
+  fail("the editor did not finish") unless done.is_a?(ProcessResult) && done.success?
+  File.read(file).split('\n').reject { |line| line.starts_with?("#") }.join("\n").strip
+end
+
+def show_diff(diff : FileDiff) : Nil
+  diff.to_text.split('\n').each do |line|
+    if line.starts_with?("diff ")
+      puts paint(line, "1")
+    elsif line.starts_with?("@@")
+      puts paint(line, "36")
+    elsif line.starts_with?("+")
+      puts paint(line, "32")
+    elsif line.starts_with?("-")
+      puts paint(line, "31")
+    elsif !line.empty?
+      puts line
+    end
+  end
+end
+
+def show_commit(entry : LogEntry, names : Hash(String, Array(String)), full : Bool) : Nil
+  commit = entry.commit
+  labels = names[entry.id]?
+  puts paint(entry.id[0, 10], "33") + "  " + paint("change #{commit.change[0, 8]}", "35") + (labels ? "  " + paint(labels.join(", "), "32") : "")
+  puts "#{commit.author.label}, #{date(commit.author)}"
+  puts "    " + commit.title
+  if full && !commit.body.empty?
+    puts ""
+    commit.body.split('\n').each { |line| puts "    " + line }
+  end
+  puts ""
+end
+
+def label(repo : Repository) : Hash(String, Array(String))
+  table = must(repo.refs.table)
+  names = {} of String => Array(String)
+  table.under("").each do |row|
+    next if row[0].starts_with?("saves/")
+    names[row[1]] = (names[row[1]]? || [] of String) + [row[0].partition("/")[2]]
+  end
+  names
+end
+
+def status(repo : Repository, tree : Worktree) : Nil
+  table = must(repo.refs.table)
+  puts "On #{table.branch || "commit " + table.head[0, 10]}"
+  if merge = tree.pending
+    left = tree.unresolved
+    puts "Merging #{merge.theirs[0, 10]}, " + (left.empty? ? "ready to commit" : "resolve these files and commit:")
+    left.each { |path| puts "  " + paint(path, "31") }
+  end
+  changes = must(tree.status)
+  puts "Nothing has changed" if changes.empty?
+  changes.each do |change|
+    color = change.status == "deleted" ? "31" : (change.status == "added" ? "32" : "33")
+    puts "  " + paint(change.status.ljust(9), color) + (change.from == change.path ? "" : change.from + " to ") + change.path
+  end
+end
+
+def commit(repo : Repository, tree : Worktree, args : Arguments, amend : Bool) : Nil
+  message = args["-m"]?
+  if message.nil? && !amend && tree.pending.nil?
+    fail("nothing to commit") if must(tree.status).empty?
+    message = edit(repo, "")
+    fail("a commit needs a message") if message.empty?
+  end
+  id = must(tree.commit(message || "", scopes(tree, args.words + args.paths), amend))
+  made = must(repo.objects.commit(id))
+  puts "#{paint(id[0, 10], "33")}  #{made.title}"
+end
+
+def diff(repo : Repository, tree : Worktree, args : Arguments) : Nil
+  only = scopes(tree, args.paths)
+  wanted = ->(path : String) { only.empty? || only.any? { |one| one.empty? || path == one || path.starts_with?(one + "/") } }
+  if args.words.size == 2
+    sides = must(repo.split(must(repo.resolve(args.words[0])), must(repo.resolve(args.words[1]))))
+    changes = compare_files(sides[0], sides[1]).select { |change| wanted.call(change.path) }
+    ids = [] of String
+    changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
+    must(repo.objects.need(ids))
+    changes.each { |change| show_diff(must(diff_file(repo, change))) }
+    return
+  end
+  fail("give at most two revisions") if args.words.size > 2
+  old = args.words.empty? ? must(tree.head_files) : must(repo.files_of(must(repo.resolve(args.words[0]))))
+  changes = compare_files(old, must(tree.files(old))).select { |change| wanted.call(change.path) }
+  must(repo.objects.need(changes.compact_map(&.old).map(&.id)))
+  changes.each { |change| show_diff(must(tree.diff(change))) }
+end
+
+def show(repo : Repository, name : String) : Nil
+  id = must(repo.resolve(name))
+  commit = must(repo.objects.commit(id))
+  show_commit(LogEntry.new(id, commit), label(repo), true)
+  sides = must(repo.split(commit.parents.first?, id))
+  changes = compare_files(sides[0], sides[1])
+  ids = [] of String
+  changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
+  must(repo.objects.need(ids))
+  changes.each { |change| show_diff(must(diff_file(repo, change))) }
+end
+
+def named(repo : Repository, kind : String, args : Arguments) : Nil
+  table = must(repo.refs.table)
+  who = must(repo.identity).label if args.flag?("--delete") || !args.words.empty?
+  if args.flag?("--delete")
+    fail("give a name to delete") unless args.words.size == 1
+    name = "#{kind}/#{args.words[0]}"
+    fail("you are on this branch") if table.head == name
+    old = table[name]? || fail("no such name: #{args.words[0]}")
+    must(repo.refs.update([RefChange.new(name, old, nil)], who || "", "delete #{name}"))
+    puts "Deleted #{args.words[0]}, it was #{old[0, 10]}"
+  elsif args.words.empty?
+    table.under(kind + "/").each do |row|
+      puts "#{row[0] == table.head ? "* " : "  "}#{row[0].partition("/")[2].ljust(24)} #{paint(row[1][0, 10], "33")}  #{must(repo.objects.commit(row[1])).title}"
+    end
+  else
+    name = "#{kind}/#{args.words[0]}"
+    fail("#{args.words[0]} already exists") if table[name]?
+    fail("invalid name: #{args.words[0]}") unless valid_ref?(name)
+    id = must(repo.resolve(args.words[1]? || "@"))
+    must(repo.refs.update([RefChange.new(name, nil, id)], who || "", "create #{name}"))
+    puts "#{args.words[0]} is at #{id[0, 10]}"
+  end
+end
+
+def switch(repo : Repository, tree : Worktree, args : Arguments) : Nil
+  name = args.words.first? || fail("give a branch to switch to")
+  table = must(repo.refs.table)
+  head = "heads/" + name
+  fail("invalid name: #{name}") unless valid_ref?(head)
+  if args.flag?("--new")
+    fail("#{name} already exists") if table[head]?
+    tip = table.commit
+    changes = tip ? [RefChange.new(head, nil, tip)] : [] of RefChange
+    must(repo.refs.update(changes, must(repo.identity).label, "switch to new #{name}", head))
+  elsif table[head]?
+    must(tree.switch(head, "switch to #{name}"))
+  elsif id = table["remotes/origin/" + name]?
+    must(repo.refs.update([RefChange.new(head, nil, id)], "switch", "create #{head}"))
+    must(tree.switch(head, "switch to #{name}"))
+  else
+    must(tree.switch(must(repo.resolve(name)), "switch to #{name}"))
+    puts "No branch is checked out, commits here belong to none"
+    return
+  end
+  puts "On #{name}"
+end
+
+def merge(tree : Worktree, id : String, name : String) : Nil
+  made = must(tree.merge(id, name))
+  if made
+    puts "Now at #{paint(made[0, 10], "33")}"
+    return
+  end
+  puts "These files have conflicts:"
+  tree.pending.as(Engine::Worktree::PendingMerge).conflicts.each { |path| puts "  " + paint(path, "31") }
+  puts "Resolve them and run dal commit, or go back with dal merge --abort"
+  exit(1)
+end
+
+def send(repo : Repository, args : Arguments) : Nil
+  table = must(repo.refs.table)
+  words = args.words.dup
+  remote = words.shift? || "origin"
+  if words.empty?
+    words << (table.branch || fail("no branch is checked out, name what to push"))
+  end
+  refs = [] of {String, String?}
+  words.each do |name|
+    full = table["heads/" + name]? ? "heads/" + name : (table["tags/" + name]? ? "tags/" + name : "heads/" + name)
+    fail("no such branch or tag: #{name}") unless table[full]? || args.flag?("--delete")
+    refs << {full, args.flag?("--delete") ? nil : table[full]?}
+  end
+  lines = must(push(repo, remote, refs, args.flag?("--force"), must(repo.identity).label))
+  puts lines.empty? ? "Everything is up to date" : lines.join("\n")
+end
+
+def review(repo : Repository, args : Arguments) : Nil
+  remote = must(Remote.named(repo, "origin"))
+  theirs = must(remote.refs)
+  target = args.words.first? || theirs.head.partition("/")[2]
+  base = theirs["heads/" + target]? || fail("the server has no branch called #{target}")
+  fail("fetch first, #{target} has commits you do not have") unless repo.objects.has?(base)
+  tip = must(repo.resolve("@"))
+  fail("there is nothing to review above #{target}") if must(repo.log([tip], [base], 1)).empty?
+  change = [RefChange.new("heads/" + target, base, tip)]
+  puts must(remote.review(must(push_request(repo, change, {} of String => String, theirs.all.values)))).strip
+end
+
+def login(url : String) : Nil
+  fail("give the address of a server, such as https://dal.example.com") unless url.includes?("://")
+  token = (Term.read_password("Access token: ") || "").strip
+  fail("no token given") if token.empty?
+  must(Repository.user_config.set("token.#{Remote.host(url)}", token))
+  puts "Saved the token for #{Remote.host(url)}"
+end
+
+def settings(args : Arguments) : Nil
+  config = args.flag?("--user") ? Repository.user_config : here.config
+  case args.words.size
+  when 0 then config.to_a.each { |pair| puts "#{pair[0]} = #{pair[0].starts_with?("token.") ? "(hidden)" : pair[1]}" }
+  when 1 then puts config[args.words[0]]? || fail("#{args.words[0]} is not set")
+  else        must(config.set(args.words[0], args.words.skip(1).join(" ")))
+  end
+end
+
+def run(command : String, rest : Array(String)) : Nil
+  valued = [] of String
+  flags = [] of String
+  case command
+  when "init"            then flags = ["--bare"]
+  when "clone"           then flags = ["--full"]
+  when "commit", "amend" then valued = ["-m"]
+  when "restore"         then valued = ["--from"]
+  when "log"             then valued = ["-n"]
+  when "branch", "tag"   then flags = ["--delete"]
+  when "switch"          then flags = ["--new"]
+  when "merge"           then flags = ["--abort"]
+  when "push"            then flags = ["--force", "--delete"]
+  when "config"          then flags = ["--user"]
+  end
+  args = Arguments.new(rest, valued, flags)
+  first = args.words.first?
+  case command
+  when "init"
+    path = absolute(first || ".")
+    must(Repository.init(path, args.flag?("--bare"), Repository.user_config["init.branch"]? || "main"))
+    puts "Made a repository in #{path}"
+    return
+  when "clone"
+    url = first || fail("give the address to clone")
+    url = absolute(url) unless url.includes?("://")
+    path = args.words[1]? || File.basename(url)
+    repo = must(clone(url, absolute(path), args.flag?("--full")))
+    puts "Cloned into #{path}, on #{must(repo.refs.table).branch}"
+    return
+  when "login"
+    login(first || fail("give the address of a server"))
+    return
+  when "config"
+    settings(args)
+    return
+  end
+  repo = here
+  case command
+  when "log"
+    count = (args["-n"]? || "20").to_i? || fail("-n needs a number")
+    names = label(repo)
+    must(repo.log([must(repo.resolve(first || "@"))], limit: count)).each { |entry| show_commit(entry, names, false) }
+  when "show"   then show(repo, first || "@")
+  when "branch" then named(repo, "heads", args)
+  when "tag"    then named(repo, "tags", args)
+  when "remote"
+    if url = args.words[1]?
+      url = absolute(url) unless url.includes?("://")
+      must(repo.config.set("remote.#{first}", url))
+    else
+      repo.config.to_a.each { |pair| puts "#{pair[0].partition(".")[2]}  #{pair[1]}" if pair[0].starts_with?("remote.") }
+    end
+  when "fetch"  then must(fetch(repo, first || "origin")).each { |line| puts line }
+  when "push"   then send(repo, args)
+  when "review" then review(repo, args)
+  when "check"  then puts "#{must(repo.check)} objects are fine"
+  when "gc"
+    keep = must(repo.living).select { |id| repo.objects.has?(id) }
+    must(repo.objects.repack(keep))
+    puts "Packed #{keep.size} objects"
+  when "operations"
+    repo.refs.operations.each { |operation| puts "#{Time.unix(operation.time).to_local.to_s("%Y-%m-%d %H:%M")}  #{operation.what}" }
+  else
+    tree = must(Worktree.of(repo))
+    case command
+    when "status" then status(repo, tree)
+    when "commit" then commit(repo, tree, args, false)
+    when "amend"  then commit(repo, tree, args, true)
+    when "diff"   then diff(repo, tree, args)
+    when "undo"   then puts "Took back: #{must(tree.undo)}"
+    when "switch" then switch(repo, tree, args)
+    when "pick"   then puts "Now at #{must(tree.pick(must(repo.resolve(first || fail("give a commit")))))[0, 10]}"
+    when "revert" then puts "Now at #{must(tree.pick(must(repo.resolve(first || fail("give a commit"))), reverse: true))[0, 10]}"
+    when "restore"
+      paths = scopes(tree, args.words + args.paths)
+      fail("give the paths to restore, a dot for everything") if paths.empty?
+      puts "Restored #{must(tree.restore(must(repo.resolve(args["--from"]? || "@")), paths))} files"
+    when "merge"
+      if args.flag?("--abort")
+        must(tree.abort)
+        puts "The merge is gone"
+      else
+        name = first || fail("give a branch or commit to merge")
+        merge(tree, must(repo.resolve(name)), name)
+      end
+    when "pull"
+      remote = first || "origin"
+      must(fetch(repo, remote)).each { |line| puts line }
+      branch = must(repo.refs.table).branch || fail("no branch is checked out")
+      name = "#{remote}/#{branch}"
+      merge(tree, must(repo.resolve(name)), name)
+    else
+      fail("unknown command #{command}, see dal help")
+    end
+  end
+end
+
+args = Program.args
+command = args.first? || "help"
+case command
+when "help", "--help", "-h" then puts USAGE
+when "version", "--version" then puts "dal #{VERSION}"
+else                             run(command, args.skip(1))
+end

@@ -14,5 +14,5 @@ jobs:
       - run: |
           bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
           echo "$RUNNER_TEMP/iyi/bin" >> "$GITHUB_PATH"
-      - run: iyi fmt --check engine tests
+      - run: iyi fmt --check engine cmd tests version.iyi
       - run: iyi test tests

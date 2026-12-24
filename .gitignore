@@ -20,6 +20,7 @@ __pycache__/
 .vscode/
 
 # local agent state
+/.dal/
 /docs/superpowers/
 /.superpowers/
 /.claude/

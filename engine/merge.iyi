@@ -1,0 +1,168 @@
+module engine/merge
+
+import std/text
+import engine/bytes::{binary?}
+import engine/diff::{Change, compare, split_lines}
+import engine/errors::{DalError}
+import engine/objects::{Entry}
+import engine/repository::{Repository}
+
+pub struct Merged
+  getter files : Hash(String, Entry)
+  getter conflicts : Array(String)
+
+  def initialize(@files : Hash(String, Entry), @conflicts : Array(String))
+  end
+end
+
+pub struct MergedText
+  getter text : String
+  getter clean : Bool
+
+  def initialize(@text : String, @clean : Bool)
+  end
+end
+
+def close_line(io : String::Builder, lines : Array(String)) : Nil
+  lines.each { |line| io << line }
+  io << "\n" unless lines.empty? || lines.last.ends_with?("\n")
+end
+
+# Lines of one side for a stretch of the base, given the changes that fall into it.
+def side(base : Array(String), lines : Array(String), changes : Array(Change), from : Int32, stop : Int32) : Array(String)
+  return base[from, stop - from] if changes.empty?
+  first = changes.first
+  last = changes.last
+  start = first.new_at - (first.old_at - from)
+  finish = last.new_at + last.new_count + (stop - last.old_at - last.old_count)
+  lines[start, finish - start]
+end
+
+pub def merge_texts(base : String, ours : String, theirs : String, our_name : String, their_name : String) : MergedText
+  o = split_lines(base)
+  a = split_lines(ours)
+  b = split_lines(theirs)
+  left = compare(o, a)
+  right = compare(o, b)
+  clean = true
+  at = 0
+  i = 0
+  j = 0
+  text = String.build do |io|
+    while i < left.size || j < right.size
+      from = i < left.size ? left[i].old_at : right[j].old_at
+      from = right[j].old_at if j < right.size && right[j].old_at < from
+      stop = from
+      mine = [] of Change
+      other = [] of Change
+      # changes that touch or overlap belong to one stretch
+      loop do
+        if i < left.size && left[i].old_at <= stop
+          mine << left[i]
+          stop = left[i].old_at + left[i].old_count if left[i].old_at + left[i].old_count > stop
+          i += 1
+        elsif j < right.size && right[j].old_at <= stop
+          other << right[j]
+          stop = right[j].old_at + right[j].old_count if right[j].old_at + right[j].old_count > stop
+          j += 1
+        else
+          break
+        end
+      end
+      o[at, from - at].each { |line| io << line }
+      x = side(o, a, mine, from, stop)
+      y = side(o, b, other, from, stop)
+      if other.empty? || x == y
+        x.each { |line| io << line }
+      elsif mine.empty?
+        y.each { |line| io << line }
+      else
+        clean = false
+        io << "<<<<<<< " << our_name << "\n"
+        close_line(io, x)
+        io << "=======\n"
+        close_line(io, y)
+        io << ">>>>>>> " << their_name << "\n"
+      end
+      at = stop
+    end
+    o[at, o.size - at].each { |line| io << line }
+  end
+  MergedText.new(text, clean)
+end
+
+# Merges two sets of files. A conflicting text file comes back with markers, and any other
+# conflict keeps our side.
+pub def merge_files(repo : Repository, base : Hash(String, Entry), ours : Hash(String, Entry), theirs : Hash(String, Entry), our_name : String, their_name : String) : Merged | DalError
+  files = {} of String => Entry
+  conflicts = [] of String
+  paths = Set(String).new
+  [base, ours, theirs].each { |set| set.each_key { |path| paths.add(path) } }
+  paths.to_a.sorted.each do |path|
+    o = base[path]?
+    a = ours[path]?
+    b = theirs[path]?
+    if same?(a, b) || same?(o, b)
+      files[path] = a if a
+    elsif same?(o, a)
+      files[path] = b if b
+    elsif a && b && !a.link? && !b.link?
+      type = o && o.type == a.type ? b.type : a.type
+      if a.id == b.id
+        files[path] = Entry.new(type, a.name, a.id)
+        next
+      end
+      texts = [o ? repo.objects.file(o.id)! : "", repo.objects.file(a.id)!, repo.objects.file(b.id)!]
+      if texts.any? { |text| binary?(text) }
+        files[path] = a
+        conflicts << path
+        next
+      end
+      merged = merge_texts(texts[0], texts[1], texts[2], our_name, their_name)
+      files[path] = Entry.new(type, a.name, repo.write_file(merged.text))
+      conflicts << path unless merged.clean
+    else
+      # one side deleted or replaced what the other changed
+      kept = a || b
+      files[path] = kept if kept
+      conflicts << path
+    end
+  end
+  clash(files, ours, conflicts)
+  Merged.new(files, conflicts)
+end
+
+def same?(a : Entry?, b : Entry?) : Bool
+  a.nil? ? b.nil? : a.same?(b)
+end
+
+# One side may add a file where the other has a folder. Ours stays.
+def clash(files : Hash(String, Entry), ours : Hash(String, Entry), conflicts : Array(String)) : Nil
+  files.keys.each do |path|
+    at = path.index("/")
+    while at
+      parent = path[0, at]
+      if files.has_key?(parent)
+        loser = ours.has_key?(parent) ? path : parent
+        files.delete(loser)
+        conflicts << loser unless conflicts.includes?(loser)
+        break if loser == path
+      end
+      at = path.index("/", at + 1)
+    end
+  end
+end
+
+pub struct MergeResult
+  getter base : String?
+  getter merged : Merged
+
+  def initialize(@base : String?, @merged : Merged)
+  end
+end
+
+pub def merge_commits(repo : Repository, ours : String, theirs : String, our_name : String, their_name : String) : MergeResult | DalError
+  base = repo.merge_base(ours, theirs)!
+  merged = merge_files(repo, repo.files_of(base)!, repo.files_of(ours)!, repo.files_of(theirs)!, our_name, their_name)!
+  MergeResult.new(base, merged)
+end

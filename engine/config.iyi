@@ -1,0 +1,56 @@
+module engine/config
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import engine/errors::{DalError}
+
+# Settings, one `key = value` per line. Comments and unknown lines survive edits.
+pub class Config
+  @lines = [] of String
+
+  def initialize(@path : String)
+    @lines = File.read(@path).chomp.split('\n') if File.exists?(@path)
+  end
+
+  private def split(line : String) : {String, String}?
+    return nil if line.strip.empty? || line.strip.starts_with?("#")
+    key, equals, value = line.partition("=")
+    equals.empty? ? nil : {key.strip, value.strip}
+  end
+
+  def []?(key : String) : String?
+    @lines.each do |line|
+      pair = split(line)
+      return pair[1] if pair && pair[0] == key
+    end
+    nil
+  end
+
+  def to_a : Array({String, String})
+    @lines.compact_map { |line| split(line) }
+  end
+
+  def set(key : String, value : String) : Nil | DalError
+    return DalError.new("invalid setting") if key.strip.empty? || (key + value).includes?("\n") || key.includes?("=") || key.starts_with?("#")
+    remove(key)
+    @lines << "#{key.strip} = #{value.strip}"
+    save
+  end
+
+  def remove(key : String) : Nil
+    @lines = @lines.reject do |line|
+      pair = split(line)
+      !pair.nil? && pair[0] == key.strip
+    end
+    save
+  end
+
+  private def save : Nil
+    folder = File.dirname(@path)
+    Dir.mkdir_p(folder) unless Dir.exists?(folder)
+    # settings can hold access tokens
+    File.open(@path + ".new", "w", 4096, 0o600) { |file| file.write(@lines.empty? ? "" : @lines.join("\n") + "\n") }
+    File.rename(@path + ".new", @path)
+  end
+end

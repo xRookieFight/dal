@@ -1,0 +1,295 @@
+module engine/diff
+
+import std/text
+import engine/bytes::{binary?}
+import engine/errors::{DalError}
+import engine/objects::{Entry}
+import engine/repository::{Repository}
+
+# Above this much work the middle of a change is shown as replaced instead of being compared.
+MAX_EDITS = 4000
+
+# A run of lines that differs: count lines at from in the old text, count lines at from in the new.
+pub struct Change
+  getter old_at : Int32
+  getter old_count : Int32
+  getter new_at : Int32
+  getter new_count : Int32
+
+  def initialize(@old_at : Int32, @old_count : Int32, @new_at : Int32, @new_count : Int32)
+  end
+end
+
+# Lines keep their newline, so a missing one at the end of a file counts as a difference.
+pub def split_lines(text : String) : Array(String)
+  lines = [] of String
+  at = 0
+  while at < text.bytesize
+    stop = text.byte_index("\n", at) || text.bytesize - 1
+    lines << text[at, stop - at + 1]
+    at = stop + 1
+  end
+  lines
+end
+
+pub def compare(old : Array(String), new : Array(String)) : Array(Change)
+  first = 0
+  while first < old.size && first < new.size && old[first] == new[first]
+    first += 1
+  end
+  last = 0
+  while last < old.size - first && last < new.size - first && old[old.size - 1 - last] == new[new.size - 1 - last]
+    last += 1
+  end
+  # numbers compare faster than lines
+  numbers = {} of String => Int32
+  number = ->(line : String) {
+    known = numbers[line]?
+    unless known
+      known = numbers.size
+      numbers[line] = known
+    end
+    known
+  }
+  a = old[first, old.size - last - first].map { |line| number.call(line) }
+  b = new[first, new.size - last - first].map { |line| number.call(line) }
+  changes = [] of Change
+  return changes if a.empty? && b.empty?
+  return [Change.new(first, a.size, first, b.size)] if a.empty? || b.empty?
+  matches = common(a, b) || return [Change.new(first, a.size, first, b.size)]
+  x = 0
+  y = 0
+  matches << {a.size, b.size}
+  matches.each do |match|
+    changes << Change.new(first + x, match[0] - x, first + y, match[1] - y) if match[0] > x || match[1] > y
+    x = match[0] + 1
+    y = match[1] + 1
+  end
+  changes
+end
+
+# Myers' greedy algorithm. Answers the matching pairs in order, or nil when there are too many edits.
+def common(a : Array(Int32), b : Array(Int32)) : Array({Int32, Int32})?
+  limit = a.size + b.size
+  limit = MAX_EDITS if limit > MAX_EDITS
+  middle = limit + 1
+  reach = Array(Int32).new(2 * limit + 3, 0)
+  trace = [] of Array(Int32)
+  found = -1
+  d = 0
+  while d <= limit && found < 0
+    trace << reach[middle - d - 1, 2 * d + 3]
+    k = -d
+    while k <= d
+      down = k == -d || (k != d && reach[middle + k - 1] < reach[middle + k + 1])
+      x = down ? reach[middle + k + 1] : reach[middle + k - 1] + 1
+      y = x - k
+      while x < a.size && y < b.size && a[x] == b[y]
+        x += 1
+        y += 1
+      end
+      reach[middle + k] = x
+      if x >= a.size && y >= b.size
+        found = d
+        break
+      end
+      k += 2
+    end
+    d += 1
+  end
+  return nil if found < 0
+  pairs = [] of {Int32, Int32}
+  x = a.size
+  y = b.size
+  d = found
+  while d >= 0
+    # row d holds diagonals from -d - 1 to d + 1 as they were before step d
+    row = trace[d]
+    k = x - y
+    down = k == -d || (k != d && row[k + d] < row[k + d + 2])
+    back = down ? k + 1 : k - 1
+    from = d == 0 ? 0 : row[back + d + 1]
+    start = d == 0 ? 0 : (down ? from : from + 1)
+    while x > start
+      x -= 1
+      y -= 1
+      pairs << {x, y}
+    end
+    x = from
+    y = from - back
+    d -= 1
+  end
+  pairs.reversed
+end
+
+pub struct DiffLine
+  # A space, a plus or a minus.
+  getter sign : Char
+  getter old : Int32
+  getter new : Int32
+  getter text : String
+
+  def initialize(@sign : Char, @old : Int32, @new : Int32, @text : String)
+  end
+end
+
+pub struct Hunk
+  getter old_at : Int32
+  getter old_count : Int32
+  getter new_at : Int32
+  getter new_count : Int32
+  getter lines : Array(DiffLine)
+
+  def initialize(@old_at : Int32, @old_count : Int32, @new_at : Int32, @new_count : Int32, @lines : Array(DiffLine))
+  end
+
+  def header : String
+    "@@ -#{@old_count == 0 ? @old_at : @old_at + 1},#{@old_count} +#{@new_count == 0 ? @new_at : @new_at + 1},#{@new_count} @@"
+  end
+end
+
+pub def hunks(old : String, new : String, context : Int32 = 3) : Array(Hunk)
+  a = split_lines(old)
+  b = split_lines(new)
+  found = [] of Hunk
+  group = [] of Change
+  compare(a, b).each do |change|
+    if !group.empty? && change.old_at - group.last.old_at - group.last.old_count > context * 2
+      found << hunk(a, b, group, context)
+      group = [] of Change
+    end
+    group << change
+  end
+  found << hunk(a, b, group, context) unless group.empty?
+  found
+end
+
+def hunk(a : Array(String), b : Array(String), group : Array(Change), context : Int32) : Hunk
+  lead = group[0].old_at < context ? group[0].old_at : context
+  x = group[0].old_at - lead
+  y = group[0].new_at - lead
+  old_from = x
+  new_from = y
+  lines = [] of DiffLine
+  group.each do |change|
+    while x < change.old_at
+      lines << DiffLine.new(' ', x + 1, y + 1, a[x])
+      x += 1
+      y += 1
+    end
+    change.old_count.times do
+      lines << DiffLine.new('-', x + 1, 0, a[x])
+      x += 1
+    end
+    change.new_count.times do
+      lines << DiffLine.new('+', 0, y + 1, b[y])
+      y += 1
+    end
+  end
+  context.times do
+    break if x >= a.size || y >= b.size
+    lines << DiffLine.new(' ', x + 1, y + 1, a[x])
+    x += 1
+    y += 1
+  end
+  Hunk.new(old_from, x - old_from, new_from, y - new_from, lines)
+end
+
+# One file that differs between two sets of files. A renamed file has both paths.
+pub struct FileChange
+  getter path : String
+  getter from : String
+  getter old : Entry?
+  getter new : Entry?
+
+  def initialize(@path : String, @from : String, @old : Entry?, @new : Entry?)
+  end
+
+  def status : String
+    return "added" if @old.nil?
+    return "deleted" if @new.nil?
+    @from == @path ? "modified" : "renamed"
+  end
+end
+
+pub def compare_files(old : Hash(String, Entry), new : Hash(String, Entry)) : Array(FileChange)
+  found = [] of FileChange
+  added = [] of String
+  new.each do |path, entry|
+    before = old[path]?
+    if before.nil?
+      added << path
+    elsif !entry.same?(before)
+      found << FileChange.new(path, path, before, entry)
+    end
+  end
+  gone = {} of String => Array(String)
+  old.each do |path, entry|
+    next if new.has_key?(path)
+    list = gone[entry.id]?
+    unless list
+      list = [] of String
+      gone[entry.id] = list
+    end
+    list << path
+  end
+  # only files that moved without an edit are paired
+  added.each do |path|
+    list = gone[new[path].id]?
+    from = list ? list.shift? : nil
+    found << FileChange.new(path, from || path, from ? old[from] : nil, new[path])
+  end
+  gone.each { |_, paths| paths.each { |path| found << FileChange.new(path, path, old[path], nil) } }
+  found.sorted_by(&.path)
+end
+
+pub struct FileDiff
+  getter change : FileChange
+  getter binary : Bool
+  getter hunks : Array(Hunk)
+
+  def initialize(@change : FileChange, @binary : Bool, @hunks : Array(Hunk))
+  end
+
+  def added : Int32
+    @hunks.sum { |hunk| hunk.lines.count { |line| line.sign == '+' } }
+  end
+
+  def removed : Int32
+    @hunks.sum { |hunk| hunk.lines.count { |line| line.sign == '-' } }
+  end
+
+  def to_text : String
+    String.build do |io|
+      io << "diff " << @change.from << " " << @change.path << "\n"
+      old = @change.old
+      new = @change.new
+      io << "type " << old.type << " to " << new.type << "\n" if old && new && old.type != new.type
+      if @binary
+        io << "binary files differ\n"
+        next
+      end
+      next if @hunks.empty?
+      io << "--- " << (old ? @change.from : "none") << "\n"
+      io << "+++ " << (new ? @change.path : "none") << "\n"
+      @hunks.each do |hunk|
+        io << hunk.header << "\n"
+        hunk.lines.each do |line|
+          io << line.sign << line.text
+          io << "\n\\ no newline at end of file\n" unless line.text.ends_with?("\n")
+        end
+      end
+    end
+  end
+end
+
+pub def diff_texts(change : FileChange, old : String, new : String, context : Int32 = 3) : FileDiff
+  return FileDiff.new(change, old != new, [] of Hunk) if binary?(old) || binary?(new)
+  FileDiff.new(change, false, old == new ? [] of Hunk : hunks(old, new, context))
+end
+
+pub def diff_file(repo : Repository, change : FileChange, context : Int32 = 3) : FileDiff | DalError
+  old = change.old
+  new = change.new
+  diff_texts(change, old ? repo.objects.file(old.id)! : "", new ? repo.objects.file(new.id)! : "", context)
+end

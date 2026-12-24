@@ -1,0 +1,126 @@
+module tests/history_test
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
+import engine/config::{Config}
+import engine/diff::{Hunk, compare, compare_files, diff_file, hunks, split_lines}
+import engine/errors::{DalError}
+import engine/merge::{merge_commits, merge_texts}
+import engine/objects::{Entry, Person}
+import engine/refs::{RefChange, valid_ref?}
+import engine/repository::{Repository}
+
+["heads/a..b", "heads/", "heads/.a", "heads/a b", "heads", "x/y", "heads/a\\b", "heads/-x", "heads/<b>", "../heads/x", "heads/a:b", "heads/a,b"].each { |name| raise "ref #{name}" if valid_ref?(name) }
+["heads/main", "tags/v1.0", "remotes/origin/feature/x", "heads/özellik"].each { |name| raise "ref #{name}" unless valid_ref?(name) }
+
+root = Dir.tempdir + "/dal-history-" + Random::Secure.hex(8)
+repo = Repository.init(root, true).or_panic
+raise "init twice" unless Repository.init(root, true).is_a?(DalError)
+
+def snapshot(repo : Repository, files : Hash(String, String), parents : Array(String), time : Int64) : String
+  entries = {} of String => Entry
+  files.each { |path, text| entries[path] = Entry.new(1, "", repo.write_file(text)) }
+  repo.write_commit(repo.write_folder(entries), parents, Person.new("T", "t@x", time), "at #{time}")
+end
+
+ten = (1..10).map { |i| "line #{i}\n" }.join("")
+a = snapshot(repo, {"x" => ten, "d/e/f" => "deep\n", "d/g" => "g\n"}, [] of String, 1_i64)
+b = snapshot(repo, {"x" => ten.sub("line 2\n", "two\n"), "d/e/f" => "deep\n", "moved" => "g\n"}, [a], 2_i64)
+c = snapshot(repo, {"x" => ten.sub("line 9\n", "nine\n"), "d/e/f" => "deeper\n", "d/g" => "g\n", "new" => "n\n"}, [a], 3_i64)
+raise "files" unless repo.files_of(a).or_panic.keys.sorted == ["d/e/f", "d/g", "x"]
+found = repo.lookup(repo.objects.commit(a).or_panic.folder, "d/e/f").or_panic
+raise "lookup" unless found && repo.objects.file(found.id).or_panic == "deep\n"
+raise "lookup file as folder" unless repo.lookup(repo.objects.commit(a).or_panic.folder, "x/y").or_panic.nil?
+
+repo.refs.update([RefChange.new("heads/main", nil, b), RefChange.new("heads/side", nil, c)], "T", "create").or_panic
+raise "race" unless repo.refs.update([RefChange.new("heads/main", b, c), RefChange.new("heads/side", a, b)], "T", "lose").is_a?(DalError)
+table = repo.refs.table.or_panic
+raise "atomic" unless table["heads/main"]? == b && table.branch == "main" && table.commit == b
+raise "resolve" unless repo.resolve("main~1").or_panic == a && repo.resolve("side^").or_panic == a && repo.resolve("@").or_panic == b && repo.resolve(c[0, 8]).or_panic == c
+["main~2", "main^2", "nope", "main~x", "main~99999999999"].each { |name| raise "resolve #{name}" unless repo.resolve(name).is_a?(DalError) }
+
+raise "base" unless repo.merge_base(b, c).or_panic == a && repo.merge_base(a, c).or_panic == a
+result = merge_commits(repo, b, c, "main", "side").or_panic
+texts = {} of String => String
+result.merged.files.each { |path, entry| texts[path] = repo.objects.file(entry.id).or_panic }
+raise "merge" unless result.merged.conflicts.empty? && texts["x"] == ten.sub("line 2\n", "two\n").sub("line 9\n", "nine\n") && texts["d/e/f"] == "deeper\n" && texts["new"] == "n\n" && !texts.has_key?("d/g")
+m = repo.write_commit(repo.write_folder(result.merged.files), [b, c], Person.new("T", "t@x", 4_i64), "merge")
+raise "log" unless repo.log([m]).or_panic.map(&.id) == [m, c, b, a] && repo.log([m], [b]).or_panic.map(&.id) == [m, c] && repo.log([m], limit: 1, skip: 1).or_panic.map(&.id) == [c]
+
+changes = compare_files(repo.files_of(a).or_panic, repo.files_of(b).or_panic)
+raise "changes" unless changes.map { |change| "#{change.status} #{change.from} #{change.path}" } == ["renamed d/g moved", "modified x x"]
+diff = diff_file(repo, changes[1]).or_panic
+raise "diff\n#{diff.to_text}" unless diff.to_text == "diff x x\n--- x\n+++ x\n@@ -1,5 +1,5 @@\n line 1\n-line 2\n+two\n line 3\n line 4\n line 5\n" && diff.added == 1 && diff.removed == 1
+
+conflict = merge_texts("a\nb\nc\n", "a\nB\nc\n", "a\nbb\nc\n", "ours", "theirs")
+raise "conflict" unless !conflict.clean && conflict.text == "a\n<<<<<<< ours\nB\n=======\nbb\n>>>>>>> theirs\nc\n"
+raise "same edit" unless merge_texts("a\n", "b\n", "b\n", "o", "t").text == "b\n"
+raise "no newline" unless merge_texts("a", "b", "c", "o", "t").text == "<<<<<<< o\nb\n=======\nc\n>>>>>>> t\n"
+gone = snapshot(repo, {"x" => ten}, [a], 5_i64)
+raise "delete against edit" unless merge_commits(repo, gone, c, "o", "t").or_panic.merged.conflicts == ["d/e/f"]
+folder = snapshot(repo, {"new/inside" => "1"}, [a], 5_i64)
+raise "file against folder" unless merge_commits(repo, folder, c, "o", "t").or_panic.merged.conflicts.includes?("new")
+
+pack = repo.objects.pack(repo.missing([m], [a]).or_panic).or_panic
+other = Repository.init(root + "/other", true).or_panic
+other.objects.receive(repo.objects.pack(repo.missing([a], [] of String).or_panic).or_panic).or_panic
+raise "incomplete" unless other.verify([m]).is_a?(DalError)
+other.objects.receive(pack).or_panic
+raise "verify" unless other.verify([m]).or_panic == repo.missing([m], [] of String).or_panic.size && other.verify([m], [a]).or_panic < other.verify([m]).or_panic
+
+repo.refs.update([RefChange.new("heads/main", b, m)], "T", "merge side").or_panic
+repo.refs.undo("T").or_panic
+raise "undo" unless repo.refs.table.or_panic["heads/main"]? == b
+raise "undo twice" unless repo.refs.undo("T").or_panic.what == "create" && repo.refs.table.or_panic.all.empty?
+raise "undo empty" unless repo.refs.undo("T").is_a?(DalError)
+raise "living" unless repo.living.or_panic.includes?(m)
+
+config = Config.new(root + "/c/config")
+config.set("remote.origin", "https://x/y?a=b").or_panic
+config.set("user.name", "A").or_panic
+config.set("user.name", "Ada # L").or_panic
+raise "config" unless Config.new(root + "/c/config").to_a == [{"remote.origin", "https://x/y?a=b"}, {"user.name", "Ada # L"}] && config.set("a\nb", "c").is_a?(DalError)
+
+# random edits, checked by applying the hunks and against patch(1)
+def rebuild(old : Array(String), list : Array(Hunk)) : String
+  String.build do |io|
+    at = 0
+    list.each do |hunk|
+      old[at, hunk.old_at - at].each { |line| io << line }
+      hunk.lines.each { |line| io << line.text unless line.sign == '-' }
+      at = hunk.old_at + hunk.old_count
+    end
+    old[at, old.size - at].each { |line| io << line }
+  end
+end
+
+seed = 12345_u32
+random = ->(max : Int32) {
+  seed = seed &* 1103515245_u32 &+ 12345_u32
+  ((seed >> 16) % max.to_u32).to_i32
+}
+300.times do |round|
+  old = Array(String).new(random.call(40)) { "#{random.call(6)}\n" }
+  new = old.dup
+  random.call(12).times do
+    at = random.call(new.size + 1)
+    if random.call(2) == 0 || at >= new.size
+      new.insert(at, "#{random.call(6)}\n")
+    else
+      new.delete_at(at)
+    end
+  end
+  raise "diff round #{round}" unless rebuild(old, hunks(old.join(""), new.join(""))) == new.join("")
+  shortest = compare(old, new).sum { |change| change.old_count + change.new_count }
+  table = Array(Array(Int32)).new(old.size + 1) { Array(Int32).new(new.size + 1, 0) }
+  old.size.times { |i| new.size.times { |j| table[i + 1][j + 1] = old[i] == new[j] ? table[i][j] + 1 : (table[i][j + 1] > table[i + 1][j] ? table[i][j + 1] : table[i + 1][j]) } }
+  raise "not minimal #{round}" unless shortest == old.size + new.size - 2 * table[old.size][new.size]
+  third = old.map { |line| random.call(9) == 0 ? "other\n" : line }
+  raise "merge with base #{round}" unless merge_texts(old.join(""), new.join(""), old.join(""), "o", "t").text == new.join("") && merge_texts(old.join(""), old.join(""), new.join(""), "o", "t").text == new.join("")
+  merge_texts(old.join(""), new.join(""), third.join(""), "o", "t")
+end
+raise "huge" unless compare(Array(String).new(20000) { |i| "a#{i}" }, Array(String).new(20000) { |i| "b#{i}" }).size == 1
+Process.run("rm", ["-rf", root])

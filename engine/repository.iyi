@@ -1,0 +1,365 @@
+module engine/repository
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/random::{Random}
+import std/time::{Time}
+import engine/bytes::{id?}
+import engine/config::{Config}
+import engine/errors::{DalError}
+import engine/objects::{Commit, Entry, Person, COMMIT, FILE, FOLDER, encode_folder}
+import engine/refs::{RefStore, RefTable, valid_ref?}
+import engine/store::{ObjectStore}
+
+FORMAT = "dal 1\n"
+
+# A commit together with its id, as history walks answer it.
+pub struct LogEntry
+  getter id : String
+  getter commit : Commit
+
+  def initialize(@id : String, @commit : Commit)
+  end
+end
+
+pub class Repository
+  # The folder that holds the format, .dal inside a working tree.
+  getter path : String
+  getter root : String?
+  getter objects : ObjectStore
+  getter refs : RefStore
+  getter config : Config
+
+  def initialize(@path : String, @root : String?)
+    @objects = ObjectStore.new(@path)
+    @refs = RefStore.new(@path)
+    @config = Config.new(@path + "/config")
+  end
+
+  def self.open(path : String) : Repository | DalError
+    inside = File.file?(path + "/.dal/format")
+    folder = inside ? path + "/.dal" : path
+    return DalError.new("not a repository: #{path}") unless File.file?(folder + "/format") && File.file?(folder + "/refs")
+    return DalError.new("this repository needs a newer dal") unless File.read(folder + "/format") == FORMAT
+    Repository.new(folder, inside ? path : nil)
+  end
+
+  def self.discover(from : String) : Repository | DalError
+    path = from
+    until File.file?(path + "/.dal/format")
+      parent = File.dirname(path)
+      return DalError.new("not inside a repository") if parent == path
+      path = parent
+    end
+    open(path)
+  end
+
+  def self.init(path : String, bare : Bool = false, branch : String = "main") : Repository | DalError
+    return DalError.new("invalid branch name: #{branch}") unless valid_ref?("heads/" + branch)
+    folder = bare ? path : path + "/.dal"
+    return DalError.new("already a repository: #{path}") if File.exists?(folder + "/format")
+    Dir.mkdir_p(folder + "/objects")
+    Dir.mkdir_p(folder + "/packs")
+    File.write(folder + "/refs", RefTable.new("heads/" + branch, {} of String => String).encode)
+    File.write(folder + "/format", FORMAT)
+    open(path)
+  end
+
+  def self.user_config : Config
+    home = ENV["XDG_CONFIG_HOME"]? || (ENV["HOME"]? || ENV["USERPROFILE"]? || ".") + "/.config"
+    Config.new(home + "/dal/config")
+  end
+
+  def setting(key : String) : String?
+    @config[key]? || Repository.user_config[key]?
+  end
+
+  def identity : Person | DalError
+    name = ENV["DAL_NAME"]? || setting("user.name")
+    email = ENV["DAL_EMAIL"]? || setting("user.email")
+    return DalError.new("set user.name and user.email first, for example: dal config --user user.name Ada") unless name && email && !name.empty?
+    Repository.person(name, email)
+  end
+
+  def self.person(name : String, email : String) : Person
+    now = Time.local
+    Person.new(name.delete('\n'), email.delete('\n'), now.to_unix, now.offset // 60)
+  end
+
+  private def named(name : String) : String | DalError
+    table = @refs.table!
+    if name == "@" || name == "HEAD"
+      return table.commit || DalError.new("no commits yet")
+    end
+    ["heads/", "tags/", "remotes/", ""].each do |prefix|
+      if id = table[prefix + name]?
+        return id
+      end
+    end
+    return name if @objects.has?(name)
+    found = @objects.matches(name)
+    return DalError.new("ambiguous revision: #{name}") if found.size > 1
+    found.first? || DalError.new("unknown revision: #{name}")
+  end
+
+  # Understands names, abbreviated ids and any run of ~n and ^n after them.
+  def resolve(text : String) : String | DalError
+    at = 0
+    while at < text.bytesize && text.byte_at(at) != 126_u8 && text.byte_at(at) != 94_u8
+      at += 1
+    end
+    id = named(text[0, at])!
+    @objects.commit(id)!
+    while at < text.bytesize
+      step = text.byte_at(at)
+      return DalError.new("unknown revision: #{text}") unless step == 126_u8 || step == 94_u8
+      at += 1
+      from = at
+      while at < text.bytesize && text.byte_at(at) >= 48_u8 && text.byte_at(at) <= 57_u8
+        at += 1
+      end
+      count = from == at ? 1 : (text[from, at - from].to_i? || return DalError.new("unknown revision: #{text}"))
+      if step == 126_u8
+        count.times { id = @objects.commit(id)!.parents.first? || return DalError.new("#{text} is past the first commit") }
+      elsif count > 0
+        id = @objects.commit(id)!.parents[count - 1]? || return DalError.new("#{text} has no such parent")
+      end
+    end
+    id
+  end
+
+  # Newest first by commit date, leaving out everything the hidden commits can reach.
+  def log(from : Array(String), hide : Array(String) = [] of String, limit : Int32 = 2147483647, skip : Int32 = 0) : Array(LogEntry) | DalError
+    hidden = ancestors(hide)!
+    seen = Set(String).new
+    queue = CommitQueue.new
+    from.each { |id| queue.push(LogEntry.new(id, @objects.commit(id)!)) if !hidden.includes?(id) && seen.add(id) }
+    found = [] of LogEntry
+    while found.size < limit
+      entry = queue.pop
+      break unless entry
+      entry.commit.parents.each { |id| queue.push(LogEntry.new(id, @objects.commit(id)!)) if !hidden.includes?(id) && seen.add(id) }
+      if skip > 0
+        skip -= 1
+      else
+        found << entry
+      end
+    end
+    found
+  end
+
+  def ancestors(from : Array(String)) : Set(String) | DalError
+    seen = Set(String).new
+    pending = [] of String
+    from.each { |id| pending << id if seen.add(id) }
+    while id = pending.pop?
+      @objects.commit(id)!.parents.each { |parent| pending << parent if seen.add(parent) }
+    end
+    seen
+  end
+
+  def ancestor?(old : String, new : String) : Bool | DalError
+    old == new || ancestors([new])!.includes?(old)
+  end
+
+  # The newest common ancestor that no other common ancestor descends from.
+  def merge_base(a : String, b : String) : String? | DalError
+    ours = ancestors([a])!
+    common = ancestors([b])!.to_a.select { |id| ours.includes?(id) }
+    covered = Set(String).new
+    common.each { |id| @objects.commit(id)!.parents.each { |parent| covered.add(parent) } }
+    best = nil.as(String?)
+    time = -1_i64
+    common.each do |id|
+      next if covered.includes?(id)
+      made = @objects.commit(id)!.committer.time
+      if made > time || (made == time && id < (best || ""))
+        best = id
+        time = made
+      end
+    end
+    best
+  end
+
+  # The entry at a slash separated path, and nil when there is none.
+  def lookup(folder : String, path : String) : Entry? | DalError
+    entry = Entry.new(4, "", folder)
+    path.split('/').each do |part|
+      next if part.empty?
+      return nil unless entry.folder?
+      entry = @objects.folder(entry.id)!.find { |child| child.name == part } || return nil
+    end
+    entry
+  end
+
+  # Every file below a folder by its full path.
+  def files(folder : String) : Hash(String, Entry) | DalError
+    found = {} of String => Entry
+    pending = [{"", folder}]
+    while item = pending.pop?
+      @objects.folder(item[1])!.each do |entry|
+        if entry.folder?
+          pending << {item[0] + entry.name + "/", entry.id}
+        else
+          found[item[0] + entry.name] = entry
+        end
+      end
+    end
+    found
+  end
+
+  def files_of(commit : String?) : Hash(String, Entry) | DalError
+    return {} of String => Entry unless commit
+    files(@objects.commit(commit)!.folder)
+  end
+
+  # Writes the folders for a set of files and answers the root.
+  def write_folder(files : Hash(String, Entry)) : String
+    direct = [] of Entry
+    below = {} of String => Hash(String, Entry)
+    files.each do |path, entry|
+      name, slash, rest = path.partition("/")
+      if slash.empty?
+        direct << Entry.new(entry.type, name, entry.id)
+      else
+        group = below[name]?
+        unless group
+          group = {} of String => Entry
+          below[name] = group
+        end
+        group[rest] = entry
+      end
+    end
+    below.each { |name, group| direct << Entry.new(4, name, write_folder(group)) }
+    @objects.write(FOLDER, encode_folder(direct))
+  end
+
+  def write_file(data : String) : String
+    @objects.write(FILE, data)
+  end
+
+  def write_commit(folder : String, parents : Array(String), author : Person, message : String, committer : Person = author, change : String = Random::Secure.hex(16)) : String
+    @objects.write(COMMIT, Commit.new(folder, parents, change, author, committer, message.strip + "\n").encode)
+  end
+
+  # Objects a receiver needs for the wanted commits when it already has the others.
+  def missing(want : Array(String), have : Array(String)) : Array(String) | DalError
+    known = have.select { |id| @objects.has?(id) }
+    seen = Set(String).new
+    known.each { |id| mark(@objects.commit(id)!.folder, seen)! }
+    found = [] of String
+    roots = [] of String
+    log(want, known)!.each do |entry|
+      found << entry.id
+      roots << entry.commit.folder
+    end
+    # grouped by path, so versions of one file end up next to each other in the pack
+    rows = [] of {String, String}
+    roots.each { |folder| gather(folder, "", seen, rows)! }
+    found.concat(rows.sorted_by { |row| row[0] }.map { |row| row[1] })
+  end
+
+  private def mark(folder : String, seen : Set(String)) : Nil | DalError
+    return nil unless seen.add(folder)
+    @objects.folder(folder)!.each do |entry|
+      if entry.folder?
+        mark(entry.id, seen)!
+      else
+        seen.add(entry.id)
+      end
+    end
+    nil
+  end
+
+  private def gather(folder : String, path : String, seen : Set(String), rows : Array({String, String})) : Nil | DalError
+    return nil unless seen.add(folder)
+    rows << {path, folder}
+    @objects.folder(folder)!.each do |entry|
+      if entry.folder?
+        gather(entry.id, path + entry.name + "/", seen, rows)!
+      elsif seen.add(entry.id)
+        rows << {path + entry.name, entry.id}
+      end
+    end
+    nil
+  end
+
+  # Fails unless everything the commits lead to is present and well formed. History below the
+  # trusted commits is not walked again.
+  def verify(tips : Array(String), trusted : Array(String) = [] of String) : Int32 | DalError
+    ids = missing(tips, trusted)!
+    ids.each { |id| return DalError.new("missing object: #{id}") unless @objects.has?(id) }
+    folders = Set(String).new
+    ids.each do |id|
+      object = @objects.read(id)!
+      next unless object.kind == FOLDER && folders.add(id)
+      @objects.folder(id)!.each do |entry|
+        child = @objects.read(entry.id)!
+        return DalError.new("folder entry has the wrong kind: #{entry.name}") unless (child.kind == FOLDER) == entry.folder? && child.kind != COMMIT
+      end
+    end
+    ids.size
+  end
+
+  # Every object the refs and the operations log still lead to.
+  def living : Array(String) | DalError
+    table = @refs.table!
+    tips = table.all.values
+    if id = table.commit
+      tips << id
+    end
+    @refs.operations.each do |operation|
+      operation.changes.each { |change| [change.old, change.new].each { |id| tips << id if id && @objects.has?(id) } }
+      [operation.head[0], operation.head[1]].each { |id| tips << id if @objects.has?(id) }
+    end
+    missing(tips.uniq, [] of String)
+  end
+end
+
+# A binary heap with the newest commit on top, and the first pushed first among equals.
+class CommitQueue
+  @heap = [] of {Int64, Int32, LogEntry}
+  @count = 0
+
+  private def before?(a : Int32, b : Int32) : Bool
+    x = @heap[a]
+    y = @heap[b]
+    x[0] == y[0] ? x[1] < y[1] : x[0] > y[0]
+  end
+
+  private def swap(a : Int32, b : Int32) : Nil
+    kept = @heap[a]
+    @heap[a] = @heap[b]
+    @heap[b] = kept
+  end
+
+  def push(entry : LogEntry) : Nil
+    @heap << {entry.commit.committer.time, @count, entry}
+    @count += 1
+    i = @heap.size - 1
+    while i > 0 && before?(i, (i - 1) // 2)
+      swap(i, (i - 1) // 2)
+      i = (i - 1) // 2
+    end
+  end
+
+  def pop : LogEntry?
+    return nil if @heap.empty?
+    top = @heap[0][2]
+    last = @heap.pop
+    return top if @heap.empty?
+    @heap[0] = last
+    i = 0
+    loop do
+      child = i * 2 + 1
+      break if child >= @heap.size
+      child += 1 if child + 1 < @heap.size && before?(child + 1, child)
+      break unless before?(child, i)
+      swap(child, i)
+      i = child
+    end
+    top
+  end
+end

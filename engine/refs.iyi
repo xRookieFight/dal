@@ -1,0 +1,181 @@
+module engine/refs
+
+import std/text
+import std/file::{File}
+import std/time::{Time}
+import engine/bytes::{id?}
+import engine/errors::{DalError}
+
+BANNED = "~^:?*[\\,<>\"'&#%"
+
+pub def valid_ref?(name : String) : Bool
+  return false if name.bytesize > 250 || name.includes?("..") || name.includes?("@{")
+  name.bytesize.times do |i|
+    b = name.byte_at(i)
+    return false if b <= 32_u8 || b == 127_u8 || BANNED.byte_index(name[i, 1])
+  end
+  parts = name.split('/')
+  return false unless parts.size >= 2 && ["heads", "tags", "remotes"].includes?(parts[0])
+  parts.all? { |part| !part.empty? && !part.starts_with?(".") && !part.starts_with?("-") && !part.ends_with?(".") }
+end
+
+pub def short_ref(name : String) : String
+  name.partition("/")[2]
+end
+
+# One ref moving. Nil stands for a ref that does not exist.
+pub struct RefChange
+  getter name : String
+  getter old : String?
+  getter new : String?
+
+  def initialize(@name : String, @old : String?, @new : String?)
+  end
+end
+
+pub class RefTable
+  # A ref name such as heads/main, or an id when no branch is checked out.
+  getter head : String
+  getter all : Hash(String, String)
+
+  def initialize(@head : String, @all : Hash(String, String))
+  end
+
+  def []?(name : String) : String?
+    @all[name]?
+  end
+
+  def branch : String?
+    id?(@head) ? nil : short_ref(@head)
+  end
+
+  def commit : String?
+    id?(@head) ? @head : @all[@head]?
+  end
+
+  def under(prefix : String) : Array({String, String})
+    rows = [] of {String, String}
+    @all.each { |name, id| rows << {name, id} if name.starts_with?(prefix) }
+    rows.sorted_by { |row| row[0] }
+  end
+
+  def encode : String
+    String.build do |io|
+      io << "head " << @head << "\n"
+      under("").each { |row| io << row[1] << " " << row[0] << "\n" }
+    end
+  end
+
+  def self.parse(text : String) : RefTable | DalError
+    lines = text.split('\n')
+    return DalError.new("damaged refs file") unless lines[0].starts_with?("head ")
+    all = {} of String => String
+    lines.each_with_index do |line, i|
+      next if i == 0 || line.empty?
+      id, _, name = line.partition(" ")
+      return DalError.new("damaged refs file") unless id?(id) && valid_ref?(name)
+      all[name] = id
+    end
+    RefTable.new(lines[0][5, lines[0].bytesize - 5], all)
+  end
+end
+
+pub struct Operation
+  getter time : Int64
+  getter who : String
+  getter what : String
+  getter head : {String, String}
+  getter changes : Array(RefChange)
+
+  def initialize(@time : Int64, @who : String, @what : String, @head : {String, String}, @changes : Array(RefChange))
+  end
+
+  def undo? : Bool
+    @what.starts_with?("undo ")
+  end
+end
+
+# The ref table of a repository and the log of everything that changed it.
+pub class RefStore
+  def initialize(@path : String)
+  end
+
+  def table : RefTable | DalError
+    RefTable.parse(File.read(@path + "/refs"))
+  end
+
+  # Applies all the changes or none. Each one names the value the caller saw, so a push that
+  # lost a race fails instead of dropping someone's commits.
+  def update(changes : Array(RefChange), who : String, what : String, head : String? = nil) : RefTable | DalError
+    lock = File.open(@path + "/lock", "a")
+    defer lock.close
+    waited = lock.flock_exclusive
+    return DalError.new("cancelled while waiting for the ref lock") if waited.is_a?(Cancelled)
+    before = table!
+    all = before.all.dup
+    changes.each do |change|
+      return DalError.new("invalid ref name: #{change.name}") unless valid_ref?(change.name)
+      return DalError.new("#{short_ref(change.name)} has moved, fetch and try again") unless all[change.name]? == change.old
+      if id = change.new
+        return DalError.new("not an object id: #{id}") unless id?(id)
+        all[change.name] = id
+      else
+        all.delete(change.name)
+      end
+    end
+    now = head || before.head
+    return DalError.new("invalid head: #{now}") unless id?(now) || (valid_ref?(now) && now.starts_with?("heads/"))
+    after = RefTable.new(now, all)
+    File.write(@path + "/refs.new", after.encode)
+    record(who, what, {before.head, now}, changes)
+    File.rename(@path + "/refs.new", @path + "/refs")
+    after
+  end
+
+  private def clean(text : String) : String
+    text.tr("\t\n\r", "   ").strip
+  end
+
+  private def record(who : String, what : String, head : {String, String}, changes : Array(RefChange)) : Nil
+    moves = changes.map { |change| "#{change.name}:#{change.old}:#{change.new}" }.join(",")
+    line = [Time.utc.to_unix.to_s, clean(who), clean(what), head[0], head[1], moves].join("\t")
+    File.open(@path + "/operations", "a") { |file| file.write(line + "\n") }
+  end
+
+  # Newest first.
+  def operations : Array(Operation)
+    found = [] of Operation
+    return found unless File.exists?(@path + "/operations")
+    File.read(@path + "/operations").split('\n').each do |line|
+      cells = line.split('\t')
+      next unless cells.size == 6
+      changes = [] of RefChange
+      cells[5].split(',').each do |move|
+        parts = move.split(':')
+        changes << RefChange.new(parts[0], parts[1].presence, parts[2].presence) if parts.size == 3
+      end
+      found << Operation.new(cells[0].to_i64? || 0_i64, cells[1], cells[2], {cells[3], cells[4]}, changes)
+    end
+    found.reversed
+  end
+
+  # Reverses the newest operation that has not been undone yet and answers it.
+  def undo(who : String) : Operation | DalError
+    skip = 0
+    target = operations.find do |operation|
+      if operation.undo?
+        skip += 1
+        false
+      elsif skip > 0
+        skip -= 1
+        false
+      else
+        true
+      end
+    end
+    return DalError.new("nothing to undo") unless target
+    changes = target.changes.map { |change| RefChange.new(change.name, change.new, change.old) }
+    update(changes, who, "undo " + target.what, target.head[0])!
+    target
+  end
+end

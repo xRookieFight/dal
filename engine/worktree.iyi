@@ -16,6 +16,9 @@ import engine/pack::{SEAL, sealed, sealed?, store_form}
 import engine/refs::{RefChange, RefTable}
 import engine/repository::{Repository}
 
+# Names the layout of the state file. One with another name is ignored and written anew.
+STATE_FORM = "state 2"
+
 struct Cached
   getter size : Int64
   getter time : Int64
@@ -105,11 +108,18 @@ end
 pub class Worktree
   getter repo : Repository
   getter root : String
-  @cache = {} of String => Cached
+  @cache : Hash(String, Cached)? = nil
+  # The part of the state file that lists the cache, until someone needs it as a table.
+  @listed = ""
   # The folder whose files are exactly what the cache holds, or an empty string.
   @settled = ""
+  # A commit with that folder, if one is known.
+  @clean = ""
   # A folder and its files, to work out others from.
   @known : {String, Hash(String, Entry)}? = nil
+  # What the last walk saw. The state is written in this order, so the next walk can be compared
+  # with it line by line.
+  @order = [] of Seen
   @dirty = false
 
   def initialize(@repo : Repository, @root : String)
@@ -127,34 +137,68 @@ pub class Worktree
     text = File.read(file)
     return unless sealed?(text)
     reader = Reader.new(text[0, text.bytesize - SEAL])
-    read_state(reader)
+    form = reader.text
+    settled = reader.text
+    clean = reader.text
+    return unless form == STATE_FORM && settled.is_a?(String) && clean.is_a?(String)
+    @settled = settled
+    @clean = clean
+    rest = reader.bytes(reader.left.to_i64)
+    @listed = rest if rest.is_a?(String)
   end
 
-  private def read_state(reader : Reader) : Nil | DalError
-    settled = reader.text!
+  private def cache : Hash(String, Cached)
+    known = @cache
+    unless known
+      known = {} of String => Cached
+      read_list(Reader.new(@listed), known)
+      @cache = known
+    end
+    known
+  end
+
+  private def read_list(reader : Reader, into : Hash(String, Cached)) : Nil | DalError
     until reader.done?
       type = reader.byte!
       size = reader.varint! - 1
-      time = reader.varint! * 1000000000_i64
-      time += reader.varint!
+      time = reader.varint! &* 1000000000_i64
+      time = time &+ reader.varint!
       id = reader.id!
-      @cache[reader.text!] = Cached.new(size, time, type, id)
+      into[reader.text!] = Cached.new(size, time, type, id)
     end
-    @settled = settled
     nil
+  end
+
+  # Whether a walk saw exactly the files the state lists, in the same order and none of them
+  # touched. No means only that it takes a closer look.
+  private def unchanged?(list : Array(Seen)) : Bool | DalError
+    reader = Reader.new(@listed)
+    list.each do |seen|
+      return false if reader.done?
+      type = reader.byte!
+      size = reader.varint! - 1
+      time = reader.varint! &* 1000000000_i64
+      time = time &+ reader.varint!
+      reader.skip(32_i64)!
+      return false unless type == seen.type && size == seen.size && time == seen.time && reader.text! == seen.path
+    end
+    reader.done?
   end
 
   private def entries : Hash(String, Entry)
     all = {} of String => Entry
-    @cache.each { |path, item| all[path] = Entry.new(item.type, "", item.id) }
+    cache.each { |path, item| all[path] = Entry.new(item.type, "", item.id) }
     all
   end
 
   private def save : Nil
     return unless @dirty
-    text = String.build do |io|
-      write_text(io, @settled)
-      @cache.each do |path, item|
+    items = cache
+    paths = @order.map(&.path).select { |path| items.has_key?(path) }
+    paths = items.keys if paths.size != items.size
+    listed = String.build do |io|
+      paths.each do |path|
+        item = items[path]
         io.write_byte(item.type.to_u8)
         write_varint(io, item.size + 1)
         time = item.time < 0 ? 0_i64 : item.time
@@ -164,16 +208,30 @@ pub class Worktree
         write_text(io, path)
       end
     end
+    text = String.build do |io|
+      write_text(io, STATE_FORM)
+      write_text(io, @settled)
+      write_text(io, @clean)
+      io << listed
+    end
+    @listed = listed
     # losing it costs a slower status, so it does not wait for the disk
     replace_file(@repo.path + "/state", sealed(text), sync: false)
     @dirty = false
   end
 
-  # Notes that the files here are now exactly those of a folder.
-  private def settle(folder : String, files : Hash(String, Entry)) : Nil
+  # Notes that the files here are now exactly those of a folder, and of a commit if there is one.
+  private def settle(folder : String, files : Hash(String, Entry), commit : String = "") : Nil
     @known = {folder, files}
-    return if @settled == folder
+    return if @settled == folder && @clean == commit
     @settled = folder
+    @clean = commit
+    @dirty = true
+  end
+
+  private def unsettle : Nil
+    @settled = ""
+    @clean = ""
     @dirty = true
   end
 
@@ -198,9 +256,8 @@ pub class Worktree
   # A size of -1 matches no file. It stands for one touched in the second it was read, which may
   # change again within that second and look the same.
   private def remember(path : String, size : Int64, time : Int64, type : Int32, id : String, started : Int64) : Nil
-    @cache[path] = Cached.new(time >= started ? -1_i64 : size, time, type, id)
-    @settled = ""
-    @dirty = true
+    cache[path] = Cached.new(time >= started ? -1_i64 : size, time, type, id)
+    unsettle
   end
 
   # Contents of a file as they would be stored, following no links.
@@ -227,7 +284,7 @@ pub class Worktree
 
   # Whether a file still looks the way it did when its id was taken.
   private def known(seen : Seen) : Cached?
-    known = @cache[seen.path]?
+    known = cache[seen.path]?
     known && known.size == seen.size && known.time == seen.time && known.type == seen.type ? known : nil
   end
 
@@ -244,11 +301,11 @@ pub class Worktree
       remember(seen.path, seen.size, seen.time, seen.type, id, started)
       found[seen.path] = Entry.new(seen.type, "", id)
     end
-    if @cache.size > found.size
-      @cache.keys.each { |path| @cache.delete(path) unless found.has_key?(path) }
-      @settled = ""
-      @dirty = true
+    if cache.size > found.size
+      cache.keys.each { |path| cache.delete(path) unless found.has_key?(path) }
+      unsettle
     end
+    @order = list
     found
   end
 
@@ -276,15 +333,14 @@ pub class Worktree
           next if seen.type < 0 || path.bytesize == folder.bytesize + 4 && path.ends_with?(".dal")
           if rules.ignored?(path, seen.type == 0)
             if seen.type == 0
-              kept = folders || folders_of(tracked ? tracked.keys : @cache.keys)
+              kept = folders || folders_of(tracked ? tracked.keys : cache.keys)
               folders = kept
               next unless kept.includes?(path)
             else
-              next unless tracked ? tracked.has_key?(path) : @cache.has_key?(path)
+              next unless tracked ? tracked.has_key?(path) : cache.has_key?(path)
             end
           end
-          # a cached path passed this before
-          unless @cache.has_key?(path) || safe_name?(path[folder.bytesize, path.bytesize - folder.bytesize])
+          unless safe_name?(path[folder.bytesize, path.bytesize - folder.bytesize])
             return DalError.new("this name cannot be stored: #{path}")
           end
           if seen.type == 0
@@ -322,17 +378,20 @@ pub class Worktree
   # What is different here from a commit.
   def changes_from(commit : String?) : Array(FileChange) | DalError
     started = unsettled_since
-    folder = commit ? @repo.objects.commit(commit)!.folder : ""
     list = nil.as(Array(Seen)?)
-    if !folder.empty? && folder == @settled
+    if commit && !@dirty && !@settled.empty? && (commit == @clean || @repo.objects.commit(commit)!.folder == @settled)
       # the usual case, answered without building either set of files
       list = walk(nil)!
-      return [] of FileChange if list.size == @cache.size && list.all? { |seen| !known(seen).nil? }
+      return [] of FileChange if commit == @clean && unchanged?(list)!
     end
     old = at(commit)!
     now = entries_of(list || walk(old)!, false, started)
     changes = compare_files(old, now)
-    settle(folder, now) if commit && changes.empty?
+    if commit && changes.empty?
+      settle(@repo.objects.commit(commit)!.folder, now, commit)
+      # the list was in another order, which would send every status this way
+      @dirty = true if list
+    end
     save
     changes
   end
@@ -352,6 +411,16 @@ pub class Worktree
     scopes.empty? || scopes.any? { |scope| scope.empty? || path == scope || path.starts_with?(scope + "/") }
   end
 
+  # Writes the state down once the commit it speaks of is stored.
+  private def save_as(commit : String) : Nil | DalError
+    if !@settled.empty? && @repo.objects.commit(commit)!.folder == @settled
+      @clean = commit
+      @dirty = true
+    end
+    save
+    nil
+  end
+
   # Stores the chosen files on top of the given ones and answers the new root folder.
   private def capture(commit : String?, scopes : Array(String)) : String | DalError
     head = at(commit)!
@@ -369,7 +438,6 @@ pub class Worktree
     end
     folder = commit ? @repo.patch_folder(@repo.objects.commit(commit)!.folder, head, result)! : @repo.write_folder(result)
     settle(folder, result) if scopes.empty? && absent.empty?
-    save
     folder
   end
 
@@ -426,6 +494,7 @@ pub class Worktree
         id = @repo.write_commit(folder, parents, me, message)
       end
     end
+    save_as(id)!
     move(table, id, me.label, "#{amend ? "amend" : "commit"} #{message.partition("\n")[0]}")!
     self.pending = nil
     id
@@ -438,9 +507,9 @@ pub class Worktree
   end
 
   # Turns the files here from one state into another. Refuses before touching anything if a file
-  # that has to change holds work that is in neither state. The folder names the new state if it is
-  # stored.
-  def replace(from : Hash(String, Entry), to : Hash(String, Entry), folder : String = "", force : Bool = false) : Nil | DalError
+  # that has to change holds work that is in neither state. The commit is one that holds the new
+  # state, if there is one.
+  def replace(from : Hash(String, Entry), to : Hash(String, Entry), commit : String? = nil, force : Bool = false) : Nil | DalError
     now = files(from)!
     changed = compare_files(from, to).flat_map { |change| [change.path, change.from] }.uniq
     changed = (compare_files(now, to).flat_map { |change| [change.path, change.from] } + changed).uniq if force
@@ -458,23 +527,21 @@ pub class Worktree
     end
     @repo.objects.need(changed.compact_map { |path| to[path]? }.map(&.id))!
     clean = force || compare_files(now, from).empty?
-    @settled = ""
-    @dirty = true
+    unsettle
     changed.each do |path|
       next if to.has_key?(path)
       remove(path)
-      @cache.delete(path)
+      cache.delete(path)
     end
     write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }.sorted, to)!
-    settle(folder, to) if clean && !folder.empty?
+    settle(@repo.objects.commit(commit)!.folder, to, commit) if clean && commit
     save
     nil
   end
 
   # Turns the files of one commit into those of another and leaves unrelated changes alone.
   def move_files(from : String?, to : String?) : Nil | DalError
-    folder = to ? @repo.objects.commit(to)!.folder : ""
-    replace(at(from)!, at(to)!, folder)
+    replace(at(from)!, at(to)!, to)
   end
 
   private def same?(a : Entry?, b : Entry?) : Bool
@@ -561,6 +628,7 @@ pub class Worktree
     return nil if changes_from(tip)!.empty?
     me = Repository.person("dal", "")
     id = @repo.write_commit(capture(tip, [] of String)!, tip ? [tip] : [] of String, me, "Saved before #{what}")
+    save_as(id)!
     @repo.refs.update([RefChange.new("saves/last", table["saves/last"]?, id)], who, what)!
     nil
   end

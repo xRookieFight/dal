@@ -63,6 +63,7 @@ end
 pub def safe_name?(name : String) : Bool
   return false if name.empty? || name == "." || name == ".." || name.bytesize > 255
   return false if name.includes?("/") || name.includes?("\\") || name.includes?("\0")
+  return true unless name.starts_with?(".")
   # Windows drops trailing dots and spaces and reads a colon as a stream name
   folded = name.downcase.partition(":")[0].rstrip(". ")
   folded != ".dal"

@@ -47,6 +47,24 @@ raise "clean" unless tree.status.or_panic.empty? && tree.commit("again").is_a?(D
 saved = repo.files_of(first).or_panic
 raise "types" unless saved["link"].link? && saved["src/deep/run"].executable? && repo.objects.file(saved["link"].id).or_panic == "a.txt"
 
+# every command is a new process that only has the state file to go by
+fresh = -> { Worktree.of(repo).or_panic.status.or_panic.map { |change| "#{change.status} #{change.path}" } }
+Process.run("sleep", ["0.1"])
+3.times { raise "fresh" unless fresh.call.empty? }
+put.call("src/new", "new\n")
+raise "fresh added" unless fresh.call == ["added src/new"] && fresh.call == ["added src/new"]
+File.delete(root + "/src/new")
+Process.run("touch", ["-d", "2500-01-01", root + "/src/deep/run"])
+2.times { raise "far time" unless fresh.call.empty? }
+put.call("a.txt", "one\ntwo\nTHREE\n")
+raise "fresh modified" unless fresh.call == ["modified a.txt"]
+File.delete(root + "/a.txt")
+raise "fresh deleted" unless fresh.call == ["deleted a.txt"]
+put.call("a.txt", "one\ntwo\nthree\n")
+File.write(root + "/.dal/state", "junk")
+2.times { raise "broken state" unless fresh.call.empty? }
+tree = Worktree.of(repo).or_panic
+
 # same size within the same second must still be noticed
 put.call("a.txt", "one\nTWO\nthree\n")
 raise "racy" unless tree.status.or_panic.map(&.status) == ["modified"]

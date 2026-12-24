@@ -92,7 +92,8 @@ pub class Eye
       return nil if name.includes?("\0") || Disk.statx(@folder, name.to_unsafe, 256, 579_u32, @buffer) != 0
       mode = (@buffer + 28).as(Pointer(UInt16)).value.to_i32
       size = (@buffer + 40).as(Pointer(UInt64)).value.to_i64
-      time = (@buffer + 112).as(Pointer(Int64)).value * 1000000000_i64 + (@buffer + 120).as(Pointer(UInt32)).value
+      # a time can lie centuries away, and one that wraps around still tells two files apart
+      time = (@buffer + 112).as(Pointer(Int64)).value &* 1000000000_i64 &+ (@buffer + 120).as(Pointer(UInt32)).value.to_i64
       type = case mode & 61440
              when 16384 then 0
              when 32768 then mode & 64 == 0 ? 1 : 2
@@ -104,7 +105,7 @@ pub class Eye
       info = File.info?(@path.empty? ? name : "#{@path}/#{name}", follow_symlinks: false)
       return nil unless info
       type = info.directory? ? 0 : (info.symlink? ? 3 : (info.file? ? (info.permissions.owner_execute? ? 2 : 1) : -1))
-      Look.new(type, info.size, info.modification_time * 1000000000_i64)
+      Look.new(type, info.size, info.modification_time &* 1000000000_i64)
     {% end %}
   end
 

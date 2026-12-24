@@ -112,6 +112,18 @@ raise "undo pick" unless get.call("extra").nil? && repo.resolve("@").or_panic ==
 tree.undo.or_panic
 raise "undo switch" unless repo.refs.table.or_panic.branch == "main" && get.call("c.txt").nil?
 
+# an operation written just before a crash never happened
+before = repo.refs.operations.size
+File.open(root + "/.dal/operations", "a") { |file| file.write("0\tx\tcommit crash\theads/main\theads/main\theads/main:#{first}:#{side}\n") }
+raise "crashed operation" unless repo.refs.operations.size == before
+repo.refs.update([RefChange.new("heads/late", nil, first)], "t", "branch late").or_panic
+raise "after a crash" unless repo.refs.operations.size == before + 1 && repo.refs.operations[0].what == "branch late"
+
+# two commits on the same bare head, of which only one may win
+repo.refs.update([] of RefChange, "t", "leave", first, "heads/main").or_panic
+raise "moved head" unless repo.refs.update([] of RefChange, "t", "late", side, "heads/main").is_a?(DalError)
+repo.refs.update([] of RefChange, "t", "return", "heads/main", first).or_panic
+
 # a link that replaced a folder must not redirect writes
 Dir.mkdir_p(root + "-outside")
 hostile = repo.files_of(reverted).or_panic

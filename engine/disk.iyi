@@ -17,6 +17,7 @@ lib Disk
     {% if flag?(:linux) %}
       fun open(path : UInt8*, flags : Int32) : Int32
       fun close(fd : Int32) : Int32
+      fun errno = __errno_location : Int32*
       fun statx(folder : Int32, name : UInt8*, flags : Int32, mask : UInt32, buffer : UInt8*) : Int32
     {% end %}
   {% end %}
@@ -52,11 +53,12 @@ pub def append_file(path : String, data : String) : Nil
 end
 
 # What a name on disk is. The type is 0 for a folder, 1 for a file, 2 for an executable one, 3 for
-# a link and -1 for anything that cannot be stored.
+# a link, -1 for anything that cannot be stored and -2 for what the system will not show.
 pub struct Look
   getter type : Int32
   getter size : Int64
-  # Last change in nanoseconds since 1970, in whole seconds where the system gives no more.
+  # Last change in nanoseconds since 1970, in whole seconds where the system gives no more. On
+  # Linux it is the time no program can set, so putting an old date on a file hides nothing.
   getter time : Int64
 
   def initialize(@type : Int32, @size : Int64, @time : Int64)
@@ -86,14 +88,27 @@ pub class Eye
     {% end %}
   end
 
+  # Whether the folder can be listed.
+  def open? : Bool
+    {% if flag?(:linux) %}
+      @folder >= 0
+    {% else %}
+      Dir.exists?(@path)
+    {% end %}
+  end
+
   def look(name : String) : Look?
     {% if flag?(:linux) %}
-      # 256 is do not follow links, 0x243 asks for type, mode, size and time
-      return nil if name.includes?("\0") || Disk.statx(@folder, name.to_unsafe, 256, 579_u32, @buffer) != 0
+      return nil if name.includes?("\0")
+      # 256 is do not follow links, 0x283 asks for type, mode, size and time
+      if Disk.statx(@folder, name.to_unsafe, 256, 643_u32, @buffer) != 0
+        # 2 and 20 say that nothing is there
+        return [2, 20].includes?(Disk.errno.value) ? nil : Look.new(-2, 0_i64, 0_i64)
+      end
       mode = (@buffer + 28).as(Pointer(UInt16)).value.to_i32
       size = (@buffer + 40).as(Pointer(UInt64)).value.to_i64
       # a time can lie centuries away, and one that wraps around still tells two files apart
-      time = (@buffer + 112).as(Pointer(Int64)).value &* 1000000000_i64 &+ (@buffer + 120).as(Pointer(UInt32)).value.to_i64
+      time = (@buffer + 96).as(Pointer(Int64)).value &* 1000000000_i64 &+ (@buffer + 104).as(Pointer(UInt32)).value.to_i64
       type = case mode & 61440
              when 16384 then 0
              when 32768 then mode & 64 == 0 ? 1 : 2

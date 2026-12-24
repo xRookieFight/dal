@@ -45,4 +45,47 @@ raise "clone" unless File.read(root + "/copy/sub/b") == "three\n"
 raise "outside" unless sh(root, "cd work && dal commit -m x ../other", false).includes?("outside the repository")
 raise "unknown" unless sh(root, "cd work && dal nothing", false).includes?("unknown command")
 sh(root, "dal status", false)
+
+# work that is easy to lose, each in a repository of its own
+fresh = ->(name : String, line : String) { sh(root, "mkdir #{name} && cd #{name} && dal init && " + line) }
+at = ->(name : String, line : String) { sh(root, "cd #{name} && " + line) }
+
+fresh.call("dates", "echo older > a && dal commit -m 1 && dal branch old && echo newer > a && dal commit -m 2 && sleep 0.1 && dal status && touch -r a keep && echo mine! > a && touch -r keep a")
+raise "a file with its old date" unless at.call("dates", "dal status").includes?("modified a")
+sh(root, "cd dates && dal switch old", false)
+
+fresh.call("secret", "echo old > s && dal commit -m 1 && rm s && echo s > .dalignore && dal commit -m 2 && echo work > s && dal restore --from @~ s")
+raise "ignored work" unless at.call("secret", "cat s && dal undo && cat s").includes?("old\nTook back: restore\nwork\n")
+
+fresh.call("back", "echo 1 > a && dal commit -m 1 && echo 2 > a && dal commit -m 2 && dal restore --from @~ a")
+raise "undo of a restore from elsewhere" unless at.call("back", "dal undo && cat a").ends_with?("Took back: restore\n2\n")
+raise "undo with changes" unless at.call("back", "echo 3 > a && dal restore --from @~ a && dal undo && cat a").ends_with?("Took back: restore\n3\n")
+
+fresh.call("shut", "mkdir d && echo t > d/t && dal commit -m 1 && chmod 400 d")
+raise "unreadable folder" unless sh(root, "cd shut && dal commit -m 2", false).includes?("cannot read")
+raise "unreadable file" unless sh(root, "cd shut && chmod 700 d && echo u > d/t && chmod 000 d/t && dal status", false).includes?("permission denied")
+
+fresh.call("build", "mkdir build && echo a > build/a && dal commit -m 1 && echo build/ > .dalignore && echo b > build/b && echo c > build/a")
+left = at.call("build", "dal status")
+raise "ignored folder" if left.includes?("build/b") || !left.includes?("build/a")
+
+fresh.call("room", "echo x > x && echo g > g && dal commit -m 1 && dal branch old && rm x g && mkdir x && echo t > x/t && dal commit -m 2 && echo work > x/new")
+raise "in the way" unless sh(root, "cd room && dal switch old", false).includes?("x/new is in the way of x") && File.exists?(root + "/room/x/t")
+raise "empty folders" unless at.call("room", "rm x/new && mkdir -p x/e/f && dal switch old && cat x").ends_with?("x\n")
+
+two = "echo 0 > \"$F\" && dal commit -m 0 && dal branch side && echo 1 > \"$F\" && dal commit -m 1 && dal switch side && echo 2 > \"$F\" && dal commit -m 2"
+fresh.call("lines", "F='one\ntwo' && " + two)
+sh(root, "cd lines && dal merge main", false)
+raise "unresolved" unless sh(root, "cd lines && dal commit", false).includes?("unresolved")
+
+fresh.call("abort", "F=a && " + two)
+sh(root, "cd abort && dal merge main", false)
+raise "abort" unless at.call("abort", "echo solved > a && echo hand > made && dal merge --abort && cat a made").ends_with?("2\nhand\n")
+raise "undo abort" unless at.call("abort", "dal undo && cat a && dal commit && dal show @^2").includes?("solved\n")
+
+sh(root, "dal clone work pusher && cd pusher && echo p > p && dal commit -m P")
+raise "push to a checked out branch" unless sh(root, "cd pusher && dal push", false).includes?("main is checked out there")
+
+fresh.call("large", "truncate -s 536870913 big")
+raise "too large" unless at.call("large", "dal status").includes?("big") && sh(root, "cd large && dal commit -m big", false).includes?("larger than 512 MiB")
 Process.run("rm", ["-rf", root])

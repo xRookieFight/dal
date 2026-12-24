@@ -102,17 +102,32 @@ pub class RefStore
   end
 
   def table : RefTable | DalError
-    RefTable.parse(File.read(@path + "/refs"))
+    RefTable.parse(load[0])
+  end
+
+  # The table as text and how much of the operations file belongs to it. An operation written
+  # just before a crash lies past that point and never happened.
+  private def load : {String, Int64}
+    text = File.read(@path + "/refs")
+    start = text.rindex("\nlog ") || return {text, 0_i64}
+    {text[0, start + 1], text[start + 5, text.bytesize - start - 5].strip.to_i64? || 0_i64}
+  end
+
+  def store(table : RefTable, logged : Int64) : Nil
+    replace_file(@path + "/refs", "#{table.encode}log #{logged}\n")
   end
 
   # Applies all the changes or none. Each one names the value the caller saw, so a push that
-  # lost a race fails instead of dropping someone's commits.
-  def update(changes : Array(RefChange), who : String, what : String, head : String? = nil) : RefTable | DalError
+  # lost a race fails instead of dropping someone's commits. A caller that moves a bare head
+  # names the one it saw too.
+  def update(changes : Array(RefChange), who : String, what : String, head : String? = nil, seen : String? = nil) : RefTable | DalError
     lock = File.open(@path + "/lock", "a")
     defer lock.close
     waited = lock.flock_exclusive
     return DalError.new("cancelled while waiting for the ref lock") if waited.is_a?(Cancelled)
-    before = table!
+    text, logged = load
+    before = RefTable.parse(text)!
+    return DalError.new("the checked out commit has changed, try again") if seen && seen != before.head
     all = before.all.dup
     changes.each do |change|
       return DalError.new("invalid ref name: #{change.name}") unless valid_ref?(change.name)
@@ -127,8 +142,7 @@ pub class RefStore
     now = head || before.head
     return DalError.new("invalid head: #{now}") unless id?(now) || (valid_ref?(now) && now.starts_with?("heads/"))
     after = RefTable.new(now, all)
-    record(who, what, {before.head, now}, changes)
-    replace_file(@path + "/refs", after.encode)
+    store(after, record(who, what, {before.head, now}, changes, logged))
     after
   end
 
@@ -136,17 +150,28 @@ pub class RefStore
     text.tr("\t\n\r", "   ").strip
   end
 
-  private def record(who : String, what : String, head : {String, String}, changes : Array(RefChange)) : Nil
+  # Answers the new size of the operations file.
+  private def record(who : String, what : String, head : {String, String}, changes : Array(RefChange), logged : Int64) : Int64
+    file = @path + "/operations"
+    size = File.exists?(file) ? File.size(file).to_i64 : 0_i64
+    if size > logged
+      File.truncate(file, logged)
+      size = logged
+    end
     moves = changes.map { |change| "#{change.name}:#{change.old}:#{change.new}" }.join(",")
-    line = [Time.utc.to_unix.to_s, clean(who), clean(what), head[0], head[1], moves].join("\t")
-    File.open(@path + "/operations", "a") { |file| file.write(line + "\n") }
+    line = [Time.utc.to_unix.to_s, clean(who), clean(what), head[0], head[1], moves].join("\t") + "\n"
+    File.open(file, "a") { |out_file| out_file.write(line) }
+    size + line.bytesize
   end
 
   # Newest first.
   def operations : Array(Operation)
     found = [] of Operation
     return found unless File.exists?(@path + "/operations")
-    File.read(@path + "/operations").split('\n').each do |line|
+    logged = load[1]
+    text = File.read(@path + "/operations")
+    text = text[0, logged.to_i32] if logged < text.bytesize
+    text.split('\n').each do |line|
       cells = line.split('\t')
       next unless cells.size == 6
       changes = [] of RefChange

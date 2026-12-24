@@ -98,7 +98,7 @@ pub class Repository
     folder = bare ? path : path + "/.dal"
     return DalError.new("already a repository: #{path}") if File.exists?(folder + "/format")
     Dir.mkdir_p(folder + "/packs")
-    File.write(folder + "/refs", RefTable.new("heads/" + branch, {} of String => String).encode)
+    RefStore.new(folder).store(RefTable.new("heads/" + branch, {} of String => String), 0_i64)
     File.write(folder + "/format", FORMAT)
     open(path)
   end
@@ -418,15 +418,19 @@ pub class Repository
     ids.size
   end
 
-  # Reads every object again and compares it with its id.
+  # Reads every object again and compares it with its id. Only a partial clone may lack some.
   def check : Int32 | DalError
-    ids = living!
-    ids.each do |id|
-      next unless @objects.has?(id)
+    count = 0
+    living!.each do |id|
+      unless @objects.has?(id)
+        next if @config["partial"]?
+        return DalError.new("missing object: #{id}")
+      end
       object = @objects.read(id)!
       return DalError.new("damaged object: #{id}") unless object_id(object.kind, object.data) == id
+      count += 1
     end
-    ids.size
+    count
   end
 
   # Every object the refs and the operations log still lead to.

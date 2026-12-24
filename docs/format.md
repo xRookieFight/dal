@@ -67,4 +67,4 @@ An index is a sealed file of the eight bytes DALINDX1, 256 running counts by fir
 
 ## Refs
 
-The refs file starts with a head line, followed by one line per ref with the id, a space and the name. The head is a ref name, or an id when no branch is checked out. Names start with heads/, tags/, remotes/, saves/ for work that dal undo can bring back, or reviews/ for the versions of a review on a server. The file is replaced as a whole, so several refs can change in one step.
+The refs file starts with a head line, followed by one line per ref with the id, a space and the name. The head is a ref name, or an id when no branch is checked out. Names start with heads/, tags/, remotes/, saves/ for work that dal undo can bring back, or reviews/ for the versions of a review on a server. The last line is the word log and how many bytes of the operations file belong to the table. Anything after that was written by a command that did not finish, and the next one cuts it off. The file is replaced as a whole, so several refs can change in one step.

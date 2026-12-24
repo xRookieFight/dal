@@ -1,0 +1,373 @@
+module engine/store
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/random::{Random}
+import std/compress::{Zlib, Inflater, Envelope, CompressError}
+import engine/bytes::{to_hex, from_hex, u32, oid?, hex?, ZERO}
+import engine/delta::{apply_delta}
+import engine/errors::{GitError}
+import engine/objects::{RawObject, Commit, TreeEntry, hash_object, parse_tree, parse_tag}
+
+# Largest object the engine will inflate, 512 MiB.
+pub MAX_OBJECT = 536870912_i64
+
+KINDS = {1 => "commit", 2 => "tree", 3 => "blob", 4 => "tag"}
+
+pub struct PackEntry
+  getter type : Int32
+  getter size : Int64
+  # First byte of the compressed data.
+  getter body : Int32
+  # Offset distance of an ofs delta, else 0.
+  getter back : Int64
+  # Base of a ref delta, else empty.
+  getter base : String
+
+  def initialize(@type : Int32, @size : Int64, @body : Int32, @back : Int64, @base : String)
+  end
+end
+
+pub def pack_kind(type : Int32) : String?
+  KINDS[type]?
+end
+
+# Reads an entry header out of data at the given position.
+pub def entry_header(data : String, at : Int32) : PackEntry | GitError
+  return GitError.new("truncated pack") if at >= data.bytesize
+  b = data.byte_at(at).to_i64
+  at += 1
+  type = ((b >> 4) & 7_i64).to_i32
+  size = b & 15_i64
+  shift = 4
+  while b >= 128_i64
+    return GitError.new("truncated pack") if at >= data.bytesize || shift > 53
+    b = data.byte_at(at).to_i64
+    at += 1
+    size |= (b & 127_i64) << shift
+    shift += 7
+  end
+  back = 0_i64
+  base = ""
+  if type == 6
+    return GitError.new("truncated pack") if at >= data.bytesize
+    b = data.byte_at(at).to_i64
+    at += 1
+    back = b & 127_i64
+    while b >= 128_i64
+      return GitError.new("truncated pack") if at >= data.bytesize || back > 36028797018963968_i64
+      b = data.byte_at(at).to_i64
+      at += 1
+      back = ((back + 1) << 7) | (b & 127_i64)
+    end
+  elsif type == 7
+    return GitError.new("truncated pack") if at + 20 > data.bytesize
+    base = to_hex(data, at)
+    at += 20
+  elsif type == 0 || type == 5
+    return GitError.new("unknown pack entry type")
+  end
+  return GitError.new("object is larger than the limit") if size > MAX_OBJECT
+  PackEntry.new(type, size, at, back, base)
+end
+
+# Inflates exactly size bytes and answers how much input that took. The stream is cut off as soon
+# as it outgrows the size its header claims, so a hostile pack cannot expand without bound.
+pub def inflate_entry(data : String, at : Int32, size : Int64) : {String, Int32} | GitError
+  pos = at
+  inflater = Inflater.new(Envelope::Zlib) do
+    if pos >= data.bytesize
+      nil
+    else
+      count = data.bytesize - pos
+      count = 16384 if count > 16384
+      piece = data[pos, count]
+      pos += count
+      piece
+    end
+  end
+  output = String::Builder.new(size.to_i32)
+  loop do
+    piece = inflater.read(65536)
+    return GitError.new("corrupt object: #{piece.message}") if piece.is_a?(CompressError)
+    break if piece.empty?
+    return GitError.new("object is longer than its header says") if output.bytesize + piece.bytesize > size
+    output << piece
+  end
+  return GitError.new("object is shorter than its header says") unless output.bytesize.to_i64 == size
+  {output.to_s, pos - inflater.leftover.bytesize - at}
+end
+
+# One pack file and its version 2 index. The index stays in memory, the pack is read by ranges.
+class Pack
+  getter count : Int32
+  @index : String
+  @offsets : Array(Int64)? = nil
+  @size : Int64
+
+  def initialize(@path : String, @index : String)
+    @count = u32(@index, 8 + 255 * 4).to_i32
+    @size = File.size(@path)
+  end
+
+  def self.open(path : String) : Pack | GitError
+    index = File.read(path[0, path.bytesize - 5] + ".idx")
+    unless index.bytesize >= 1072 && u32(index, 0) == 4285812579_i64 && u32(index, 4) == 2_i64
+      return GitError.new("unsupported pack index")
+    end
+    count = u32(index, 8 + 255 * 4)
+    return GitError.new("truncated pack index") if index.bytesize.to_i64 < 1032_i64 + count * 28 + 40
+    Pack.new(path, index)
+  end
+
+  def oid_at(i : Int32) : String
+    to_hex(@index, 1032 + i * 20)
+  end
+
+  def offset_at(i : Int32) : Int64
+    base = 1032 + @count * 24
+    value = u32(@index, base + i * 4)
+    return value if value < 2147483648_i64
+    at = base + @count * 4 + ((value - 2147483648_i64) * 8).to_i32
+    (u32(@index, at) << 32) | u32(@index, at + 4)
+  end
+
+  private def order(i : Int32, raw : String) : Int32
+    at = 1032 + i * 20
+    raw.bytesize.times do |k|
+      a = @index.byte_at(at + k)
+      b = raw.byte_at(k)
+      return a < b ? -1 : 1 unless a == b
+    end
+    0
+  end
+
+  # First position whose id is not below the raw prefix.
+  private def lower(raw : String) : Int32
+    first = raw.byte_at(0).to_i32
+    low = first == 0 ? 0 : u32(@index, 8 + (first - 1) * 4).to_i32
+    high = u32(@index, 8 + first * 4).to_i32
+    while low < high
+      middle = (low + high) // 2
+      if order(middle, raw) < 0
+        low = middle + 1
+      else
+        high = middle
+      end
+    end
+    low
+  end
+
+  def find(oid : String) : Int64?
+    raw = from_hex(oid)
+    i = lower(raw)
+    i < @count && order(i, raw) == 0 ? offset_at(i) : nil
+  end
+
+  def matches(prefix : String) : Array(String)
+    even = prefix.bytesize % 2 == 0 ? prefix : prefix[0, prefix.bytesize - 1]
+    found = [] of String
+    i = lower(from_hex(even))
+    while i < @count && order(i, from_hex(even)) == 0
+      oid = oid_at(i)
+      found << oid if oid.starts_with?(prefix)
+      i += 1
+    end
+    found
+  end
+
+  # Where the entry after this one starts, which bounds how much has to be read.
+  private def stop_of(offset : Int64) : Int64
+    known = @offsets
+    unless known
+      known = Array(Int64).new(@count) { |i| offset_at(i) }.sorted
+      @offsets = known
+    end
+    low = 0
+    high = known.size
+    while low < high
+      middle = (low + high) // 2
+      if known[middle] <= offset
+        low = middle + 1
+      else
+        high = middle
+      end
+    end
+    low < known.size ? known[low] : @size - 20
+  end
+
+  def entry(offset : Int64) : {PackEntry, String} | GitError
+    count = stop_of(offset) - offset
+    return GitError.new("corrupt pack index") if offset < 12 || count <= 0 || count > 2147483647_i64
+    slice = ""
+    File.open(@path, "r") do |file|
+      file.seek(offset)
+      slice = file.read_bytes(count.to_i32)
+    end
+    header = entry_header(slice, 0)!
+    data, _ = inflate_entry(slice, header.body, header.size)!
+    {header, data}
+  end
+end
+
+# The object database of one repository: loose objects and packs.
+pub class ObjectStore
+  getter path : String
+  @packs : Array(Pack)? = nil
+  @commits = {} of String => Commit
+
+  def initialize(@path : String)
+  end
+
+  private def packs : Array(Pack)
+    if known = @packs
+      return known
+    end
+    found = [] of Pack
+    folder = @path + "/pack"
+    if Dir.exists?(folder)
+      Dir.children(folder).sorted.each do |name|
+        next unless name.ends_with?(".pack") && File.exists?(folder + "/" + name[0, name.bytesize - 5] + ".idx")
+        pack = Pack.open(folder + "/" + name)
+        found << pack if pack.is_a?(Pack)
+      end
+    end
+    @packs = found
+    found
+  end
+
+  # A push or a repack adds packs behind an open store.
+  def refresh : Nil
+    @packs = nil
+  end
+
+  private def loose_path(oid : String) : String
+    "#{@path}/#{oid[0, 2]}/#{oid[2, 38]}"
+  end
+
+  def has?(oid : String) : Bool
+    return false unless oid?(oid)
+    File.exists?(loose_path(oid)) || packs.any? { |pack| !pack.find(oid).nil? }
+  end
+
+  def read(oid : String) : RawObject | GitError
+    return GitError.new("not an object id: #{oid}") unless oid?(oid)
+    path = loose_path(oid)
+    return read_loose(path, oid) if File.exists?(path)
+    packs.each do |pack|
+      if offset = pack.find(oid)
+        return read_packed(pack, offset)
+      end
+    end
+    GitError.new("object not found: #{oid}")
+  end
+
+  def read(oid : String, kind : String) : String | GitError
+    object = read(oid)!
+    return GitError.new("#{oid} is a #{object.kind}, not a #{kind}") unless object.kind == kind
+    object.data
+  end
+
+  private def read_loose(path : String, oid : String) : RawObject | GitError
+    data = Zlib.decompress(File.read(path))
+    stop = data.byte_index("\0")
+    return GitError.new("corrupt loose object: #{oid}") unless stop
+    head = data[0, stop].split(' ')
+    body = data[stop + 1, data.bytesize - stop - 1]
+    return GitError.new("corrupt loose object: #{oid}") unless head.size == 2 && head[1].to_i64? == body.bytesize.to_i64
+    RawObject.new(head[0], body)
+  end
+
+  private def read_packed(pack : Pack, offset : Int64) : RawObject | GitError
+    deltas = [] of String
+    header, data = pack.entry(offset)!
+    kind = ""
+    while header.type >= 6
+      deltas << data
+      return GitError.new("delta chain is too long") if deltas.size > 4096
+      if header.type == 6
+        offset -= header.back
+      else
+        inside = pack.find(header.base)
+        if inside.nil?
+          base = read(header.base)!
+          kind = base.kind
+          data = base.data
+          break
+        end
+        offset = inside
+      end
+      header, data = pack.entry(offset)!
+    end
+    kind = pack_kind(header.type) || "" if kind.empty?
+    while delta = deltas.pop?
+      data = apply_delta(data, delta, MAX_OBJECT)!
+    end
+    RawObject.new(kind, data)
+  end
+
+  def write(kind : String, data : String) : String
+    oid = hash_object(kind, data)
+    return oid if has?(oid)
+    folder = "#{@path}/#{oid[0, 2]}"
+    Dir.mkdir_p(folder)
+    temporary = "#{@path}/tmp_#{Random::Secure.hex(8)}"
+    File.write(temporary, Zlib.compress("#{kind} #{data.bytesize}\0" + data, 1))
+    File.chmod(temporary, 0o444)
+    File.rename(temporary, loose_path(oid))
+    oid
+  end
+
+  def commit(oid : String) : Commit | GitError
+    if known = @commits[oid]?
+      return known
+    end
+    commit = Commit.parse(read(oid, "commit")!)!
+    @commits[oid] = commit
+    commit
+  end
+
+  def tree(oid : String) : Array(TreeEntry) | GitError
+    parse_tree(read(oid, "tree")!)
+  end
+
+  # Follows annotated tags down to what they point at.
+  def peel(oid : String) : {String, String} | GitError
+    16.times do
+      object = read(oid)!
+      return {oid, object.kind} unless object.kind == "tag"
+      oid = parse_tag(object.data)![0]
+    end
+    GitError.new("tag chain is too long")
+  end
+
+  def matches(prefix : String) : Array(String)
+    return [] of String unless hex?(prefix) && prefix.bytesize >= 4 && prefix.bytesize <= 40
+    found = [] of String
+    folder = "#{@path}/#{prefix[0, 2]}"
+    if Dir.exists?(folder)
+      Dir.children(folder).each do |name|
+        found << prefix[0, 2] + name if name.starts_with?(prefix[2, prefix.bytesize - 2]) && name.bytesize == 38
+      end
+    end
+    packs.each { |pack| found.concat(pack.matches(prefix)) }
+    found.uniq
+  end
+
+  def loose : Array(String)
+    found = [] of String
+    return found unless Dir.exists?(@path)
+    Dir.children(@path).each do |folder|
+      next unless folder.bytesize == 2 && hex?(folder)
+      Dir.children(@path + "/" + folder).each { |name| found << folder + name if name.bytesize == 38 }
+    end
+    found
+  end
+
+  def packed : Array(String)
+    found = [] of String
+    packs.each { |pack| pack.count.times { |i| found << pack.oid_at(i) } }
+    found
+  end
+end

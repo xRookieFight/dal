@@ -1,0 +1,15 @@
+module engine/errors
+
+# Every expected failure in the engine: a missing object, a refused path, a lost race on a ref.
+pub struct GitError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for GitError
+  def message : String
+    @message
+  end
+end

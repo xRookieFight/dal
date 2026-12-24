@@ -1,0 +1,40 @@
+module tests/objects_test
+
+import std/text
+import std/file::{File}
+import std/dir::{Dir}
+import std/random::{Random}
+import engine/delta::{DeltaIndex, apply_delta}
+import engine/objects::{Commit, Signature, TreeEntry, encode_tree, parse_tree, safe_name?, hash_object}
+import engine/errors::{GitError}
+import engine/store::{ObjectStore, MAX_OBJECT}
+
+raise "empty blob" unless hash_object("blob", "") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+root = Dir.tempdir + "/dal-objects-" + Random::Secure.hex(8)
+store = ObjectStore.new(root)
+oid = store.write("blob", "a\0\xFFb")
+raise "loose" unless store.read(oid, "blob").or_panic == "a\0\xFFb"
+raise "kind" unless store.read(oid, "tree").is_a?(GitError)
+raise "missing" unless store.read("0" * 40).is_a?(GitError)
+raise "prefix" unless store.matches(oid[0, 7]) == [oid]
+
+entries = [TreeEntry.new("100644", "a.txt", oid), TreeEntry.new("40000", "a", oid), TreeEntry.new("100644", "a-b", oid)]
+names = parse_tree(encode_tree(entries)).or_panic.map(&.name)
+raise "tree order #{names}" unless names == ["a-b", "a.txt", "a"]
+
+me = Signature.new("A <x>\n", "a@b", 12_i64, "+0300")
+commit = Commit.new(oid, [oid], me, me, "title\n\nbody\n")
+again = Commit.parse(commit.encode).or_panic
+raise "commit" unless again.title == "title" && again.body == "body" && again.author.name == "A x" && again.author.zone == "+0300" && again.parents == [oid]
+
+base = String.build { |io| 3000.times { |i| io << "line " << i << "\n" } }
+target = base[0, 5000] + "inserted\0" + base[5200, base.bytesize - 5200] + "tail"
+delta = DeltaIndex.new(base).encode(target, target.bytesize)
+raise "delta" unless delta && delta.bytesize < 200 && apply_delta(base, delta, MAX_OBJECT).or_panic == target
+raise "delta base" unless apply_delta(base + "x", delta, MAX_OBJECT).is_a?(GitError)
+raise "delta limit" unless apply_delta(base, delta, 10_i64).is_a?(GitError)
+delta.bytesize.times { |i| raise "cut delta" unless apply_delta(base, delta[0, i], MAX_OBJECT).is_a?(GitError) }
+
+["", ".", "..", ".git", ".GIT", ".git ", "git~1", "a/b", "a\\b", ".git::$INDEX"].each { |name| raise "unsafe #{name}" if safe_name?(name) }
+[".gitignore", "a", "git", "...a"].each { |name| raise "safe #{name}" unless safe_name?(name) }

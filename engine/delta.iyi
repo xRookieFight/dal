@@ -1,0 +1,168 @@
+module engine/delta
+
+import engine/errors::{GitError}
+
+BLOCK = 16
+
+def read_size(data : String, at : Int32) : {Int64, Int32} | GitError
+  size = 0_i64
+  shift = 0
+  loop do
+    return GitError.new("truncated delta") if at >= data.bytesize || shift > 56
+    b = data.byte_at(at).to_i64
+    at += 1
+    size |= (b & 127_i64) << shift
+    shift += 7
+    break if b < 128_i64
+  end
+  {size, at}
+end
+
+pub def apply_delta(base : String, delta : String, limit : Int64) : String | GitError
+  source, at = read_size(delta, 0)!
+  target, at = read_size(delta, at)!
+  return GitError.new("delta base has the wrong size") unless source == base.bytesize.to_i64
+  return GitError.new("object is larger than the limit") if target > limit
+  output = String::Builder.new(target.to_i32)
+  written = 0_i64
+  while at < delta.bytesize
+    op = delta.byte_at(at).to_i32
+    at += 1
+    if op >= 128
+      offset = 0_i64
+      size = 0_i64
+      4.times do |i|
+        next if op & (1 << i) == 0
+        return GitError.new("truncated delta") if at >= delta.bytesize
+        offset |= delta.byte_at(at).to_i64 << (8 * i)
+        at += 1
+      end
+      3.times do |i|
+        next if op & (16 << i) == 0
+        return GitError.new("truncated delta") if at >= delta.bytesize
+        size |= delta.byte_at(at).to_i64 << (8 * i)
+        at += 1
+      end
+      size = 65536_i64 if size == 0
+      return GitError.new("delta copies past its base") if offset + size > base.bytesize.to_i64
+      written += size
+      return GitError.new("delta is longer than it says") if written > target
+      output << base[offset.to_i32, size.to_i32]
+    elsif op > 0
+      return GitError.new("truncated delta") if at + op > delta.bytesize
+      written += op
+      return GitError.new("delta is longer than it says") if written > target
+      output << delta[at, op]
+      at += op
+    else
+      return GitError.new("reserved delta instruction")
+    end
+  end
+  return GitError.new("delta is shorter than it says") unless written == target
+  output.to_s
+end
+
+def write_size(io : String::Builder, size : Int32) : Nil
+  while size >= 128
+    io.write_byte(((size & 127) | 128).to_u8)
+    size = size >> 7
+  end
+  io.write_byte(size.to_u8)
+end
+
+def write_literal(io : String::Builder, data : String, from : Int32, stop : Int32) : Nil
+  while from < stop
+    count = stop - from
+    count = 127 if count > 127
+    io.write_byte(count.to_u8)
+    io << data[from, count]
+    from += count
+  end
+end
+
+def write_copy(io : String::Builder, offset : Int32, count : Int32) : Nil
+  while count > 0
+    size = count > 65535 ? 65535 : count
+    op = 128
+    args = [] of UInt8
+    4.times do |i|
+      b = (offset >> (8 * i)) & 255
+      next if b == 0
+      op |= 1 << i
+      args << b.to_u8
+    end
+    2.times do |i|
+      b = (size >> (8 * i)) & 255
+      next if b == 0
+      op |= 16 << i
+      args << b.to_u8
+    end
+    io.write_byte(op.to_u8)
+    args.each { |b| io.write_byte(b) }
+    offset += size
+    count -= size
+  end
+end
+
+def block_hash(data : String, at : Int32) : UInt32
+  h = 2166136261_u32
+  BLOCK.times { |i| h = (h ^ data.byte_at(at + i).to_u32) &* 16777619_u32 }
+  h
+end
+
+# Blocks of an object by their hash, so one base can be tried against many targets.
+pub class DeltaIndex
+  getter base : String
+  @slots : Array(Int32)
+  @mask : UInt32
+
+  def initialize(@base : String)
+    blocks = @base.bytesize // BLOCK
+    size = 64
+    while size < blocks * 2 && size < 1048576
+      size *= 2
+    end
+    @slots = Array(Int32).new(size, -1)
+    @mask = (size - 1).to_u32
+    i = blocks - 1
+    while i >= 0
+      @slots[(block_hash(@base, i * BLOCK) & @mask).to_i32] = i * BLOCK
+      i -= 1
+    end
+  end
+
+  # Nil when the delta would not come out smaller than limit.
+  def encode(target : String, limit : Int32) : String?
+    io = String::Builder.new(limit)
+    write_size(io, @base.bytesize)
+    write_size(io, target.bytesize)
+    at = 0
+    pending = 0
+    while at + BLOCK <= target.bytesize
+      found = @slots[(block_hash(target, at) & @mask).to_i32]
+      size = 0
+      if found >= 0
+        while found + size < @base.bytesize && at + size < target.bytesize && @base.byte_at(found + size) == target.byte_at(at + size)
+          size += 1
+        end
+      end
+      if size < BLOCK
+        at += 1
+        return nil if at - pending > limit
+        next
+      end
+      while found > 0 && at > pending && @base.byte_at(found - 1) == target.byte_at(at - 1)
+        found -= 1
+        at -= 1
+        size += 1
+      end
+      write_literal(io, target, pending, at)
+      write_copy(io, found, size)
+      at += size
+      pending = at
+      return nil if io.bytesize >= limit
+    end
+    write_literal(io, target, pending, target.bytesize)
+    io.bytesize < limit ? io.to_s : nil
+  end
+end

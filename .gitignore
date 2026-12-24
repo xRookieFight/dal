@@ -1,0 +1,25 @@
+/dal
+/dal.exe
+/dist/
+/build/
+/web/bin/
+/web/.kurt/
+/web/public/app.css
+/web/db/*.sqlite3
+/web/db/*.sqlite3-*
+/web/storage/
+/web/data/
+.env
+*.pem
+*.key
+*.log
+.venv/
+__pycache__/
+.DS_Store
+.idea/
+.vscode/
+
+# local agent state
+/docs/superpowers/
+/.superpowers/
+/.claude/

@@ -1,14 +1,14 @@
 module engine/errors
 
 # Every expected failure in the engine: a missing object, a refused path, a lost race on a ref.
-pub struct GitError
+pub struct DalError
   getter message : String
 
   def initialize(@message : String)
   end
 end
 
-impl Error for GitError
+impl Error for DalError
   def message : String
     @message
   end

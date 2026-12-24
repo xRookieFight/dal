@@ -1,9 +1,7 @@
 module engine/bytes
 
 import std/text
-import std/digest::{SHA1}
-
-pub ZERO = "0000000000000000000000000000000000000000"
+import engine/errors::{DalError}
 
 HEX = "0123456789abcdef"
 
@@ -16,14 +14,14 @@ pub def hex?(text : String) : Bool
   true
 end
 
-pub def oid?(text : String) : Bool
-  text.bytesize == 40 && hex?(text)
+pub def id?(text : String) : Bool
+  text.bytesize == 64 && hex?(text)
 end
 
-pub def to_hex(data : String, at : Int32 = 0, count : Int32 = 20) : String
-  String.build(count * 2) do |io|
-    count.times do |i|
-      b = data.byte_at(at + i).to_i32
+pub def to_hex(data : String) : String
+  String.build(data.bytesize * 2) do |io|
+    data.bytesize.times do |i|
+      b = data.byte_at(i).to_i32
       io.write_byte(HEX.byte_at(b >> 4))
       io.write_byte(HEX.byte_at(b & 15))
     end
@@ -45,35 +43,89 @@ pub def from_hex(text : String) : String
   end
 end
 
-pub def u16(data : String, at : Int32) : Int32
-  (data.byte_at(at).to_i32 << 8) | data.byte_at(at + 1).to_i32
+pub def write_varint(io : String::Builder, value : Int64) : Nil
+  while value >= 128_i64
+    io.write_byte(((value & 127_i64) | 128_i64).to_u8)
+    value = value >> 7
+  end
+  io.write_byte(value.to_u8)
 end
 
-pub def u32(data : String, at : Int32) : Int64
-  (u16(data, at).to_i64 << 16) | u16(data, at + 2).to_i64
+pub def write_text(io : String::Builder, text : String) : Nil
+  write_varint(io, text.bytesize.to_i64)
+  io << text
 end
 
-pub def pack16(value : Int32) : String
-  String.build(2) do |io|
-    io.write_byte(((value >> 8) & 255).to_u8)
-    io.write_byte((value & 255).to_u8)
+pub def varint(value : Int64) : String
+  String.build(10) { |io| write_varint(io, value) }
+end
+
+# A fixed width big endian number.
+pub def fixed(value : Int64, width : Int32) : String
+  String.build(width) do |io|
+    i = width - 1
+    while i >= 0
+      io.write_byte(((value >> (8 * i)) & 255_i64).to_u8)
+      i -= 1
+    end
   end
 end
 
-pub def pack32(value : Int64) : String
-  String.build(4) do |io|
-    io.write_byte(((value >> 24) & 255_i64).to_u8)
-    io.write_byte(((value >> 16) & 255_i64).to_u8)
-    io.write_byte(((value >> 8) & 255_i64).to_u8)
-    io.write_byte((value & 255_i64).to_u8)
+pub def read_fixed(data : String, at : Int32, width : Int32) : Int64
+  value = 0_i64
+  width.times { |i| value = (value << 8) | data.byte_at(at + i).to_i64 }
+  value
+end
+
+# Reads the primitives of the format and answers an error instead of running past the end.
+pub class Reader
+  getter at : Int32
+
+  def initialize(@data : String, @at : Int32 = 0)
+  end
+
+  def done? : Bool
+    @at >= @data.bytesize
+  end
+
+  def left : Int32
+    @data.bytesize - @at
+  end
+
+  def byte : Int32 | DalError
+    return DalError.new("unexpected end of data") if done?
+    @at += 1
+    @data.byte_at(@at - 1).to_i32
+  end
+
+  def varint : Int64 | DalError
+    value = 0_i64
+    shift = 0
+    loop do
+      b = byte!.to_i64
+      return DalError.new("number is too large") if shift > 49
+      value |= (b & 127_i64) << shift
+      return value if b < 128_i64
+      shift += 7
+    end
+  end
+
+  def bytes(count : Int64) : String | DalError
+    return DalError.new("unexpected end of data") if count > left.to_i64
+    @at += count.to_i32
+    @data[@at - count.to_i32, count.to_i32]
+  end
+
+  def text : String | DalError
+    bytes(varint!)
+  end
+
+  def id : String | DalError
+    to_hex(bytes(32_i64)!)
   end
 end
 
-pub def sha1_raw(data : String) : String
-  from_hex(SHA1.hexdigest(data))
-end
-
-# Same rule as git: a NUL in the first 8000 bytes makes it binary.
+# A NUL in the first 8000 bytes makes a file binary.
 pub def binary?(data : String) : Bool
   limit = data.bytesize < 8000 ? data.bytesize : 8000
   limit.times { |i| return true if data.byte_at(i) == 0_u8 }

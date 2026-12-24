@@ -1,79 +1,145 @@
 module engine/objects
 
 import std/text
-import std/digest::{SHA1}
-import engine/bytes::{from_hex, to_hex, oid?}
-import engine/errors::{GitError}
+import std/digest::{SHA256}
+import engine/bytes::{Reader, from_hex, to_hex, varint, write_text, write_varint}
+import engine/errors::{DalError}
 
-pub struct RawObject
-  getter kind : String
-  getter data : String
+pub FILE   = 1
+pub FOLDER = 2
+pub COMMIT = 3
 
-  def initialize(@kind : String, @data : String)
+pub def kind_name(kind : Int32) : String
+  case kind
+  when FILE   then "file"
+  when FOLDER then "folder"
+  when COMMIT then "commit"
+  else             "unknown object"
   end
 end
 
-pub struct TreeEntry
-  getter mode : String
+pub struct RawObject
+  getter kind : Int32
+  getter data : String
+
+  def initialize(@kind : Int32, @data : String)
+  end
+end
+
+pub def object_id(kind : Int32, data : String) : String
+  head = String.build(11) do |io|
+    io.write_byte(kind.to_u8)
+    write_varint(io, data.bytesize.to_i64)
+  end
+  SHA256.new.update(head).update(data).hexfinal
+end
+
+pub struct Entry
+  getter type : Int32
   getter name : String
-  getter oid : String
+  getter id : String
 
-  def initialize(@mode : String, @name : String, @oid : String)
-  end
-
-  def tree? : Bool
-    @mode == "40000"
-  end
-
-  def link? : Bool
-    @mode == "120000"
-  end
-
-  def submodule? : Bool
-    @mode == "160000"
+  def initialize(@type : Int32, @name : String, @id : String)
   end
 
   def executable? : Bool
-    @mode == "100755"
+    @type == 2
+  end
+
+  def link? : Bool
+    @type == 3
+  end
+
+  def folder? : Bool
+    @type == 4
+  end
+
+  def same?(other : Entry?) : Bool
+    !other.nil? && other.id == @id && other.type == @type
   end
 end
 
-pub struct Signature
+# A folder can come from anyone, so a name that would leave the working tree or land in .dal is refused.
+pub def safe_name?(name : String) : Bool
+  return false if name.empty? || name == "." || name == ".." || name.bytesize > 255
+  return false if name.includes?("/") || name.includes?("\\") || name.includes?("\0")
+  # Windows drops trailing dots and spaces and reads a colon as a stream name
+  folded = name.downcase.partition(":")[0].rstrip(". ")
+  folded != ".dal"
+end
+
+pub def safe_path?(path : String) : Bool
+  !path.empty? && path.split('/').all? { |part| safe_name?(part) }
+end
+
+pub def encode_folder(entries : Array(Entry)) : String
+  ordered = entries.sorted_by(&.name)
+  String.build do |io|
+    ordered.each do |entry|
+      io.write_byte(entry.type.to_u8)
+      write_text(io, entry.name)
+      io << from_hex(entry.id)
+    end
+  end
+end
+
+pub def parse_folder(data : String) : Array(Entry) | DalError
+  reader = Reader.new(data)
+  entries = [] of Entry
+  last = ""
+  until reader.done?
+    type = reader.byte!
+    name = reader.text!
+    return DalError.new("unknown folder entry type") if type < 1 || type > 4
+    return DalError.new("unsafe name in folder: #{name.inspect}") unless safe_name?(name)
+    return DalError.new("folder entries are out of order") unless last < name
+    entries << Entry.new(type, name, reader.id!)
+    last = name
+  end
+  entries
+end
+
+pub struct Person
   getter name : String
   getter email : String
   getter time : Int64
-  getter zone : String
+  # Minutes east of UTC.
+  getter zone : Int32
 
-  def initialize(@name : String, @email : String, @time : Int64, @zone : String = "+0000")
+  def initialize(@name : String, @email : String, @time : Int64, @zone : Int32 = 0)
   end
 
-  # Angle brackets, newlines and NUL would break the header they are written into.
-  def self.clean(text : String) : String
-    text.delete('<').delete('>').delete('\n').delete('\r').delete('\0').strip
+  def label : String
+    "#{@name} <#{@email}>"
   end
 
-  def self.parse(line : String) : Signature
-    open = line.index("<") || 0
-    close = line.rindex(">") || line.bytesize
-    name = line[0, open].strip
-    email = close > open ? line[open + 1, close - open - 1] : ""
-    rest = close < line.bytesize ? line[close + 1, line.bytesize - close - 1].split : [] of String
-    Signature.new(name, email, (rest.empty? ? nil : rest[0].to_i64?) || 0_i64, rest.size > 1 ? rest[1] : "+0000")
+  def write(io : String::Builder) : Nil
+    write_text(io, @name)
+    write_text(io, @email)
+    write_varint(io, @time < 0 ? 0_i64 : @time)
+    write_varint(io, (@zone + 1440).to_i64)
   end
 
-  def to_line : String
-    "#{Signature.clean(@name)} <#{Signature.clean(@email)}> #{@time} #{@zone}"
+  def self.read(reader : Reader) : Person | DalError
+    name = reader.text!
+    email = reader.text!
+    time = reader.varint!
+    zone = reader.varint!
+    return DalError.new("invalid person") if zone > 2880 || time > 253402300799_i64 || (name + email).includes?("\n")
+    Person.new(name, email, time, zone.to_i32 - 1440)
   end
 end
 
 pub class Commit
-  getter tree : String
+  getter folder : String
   getter parents : Array(String)
-  getter author : Signature
-  getter committer : Signature
+  # Stays the same when the commit is amended.
+  getter change : String
+  getter author : Person
+  getter committer : Person
   getter message : String
 
-  def initialize(@tree : String, @parents : Array(String), @author : Signature, @committer : Signature, @message : String)
+  def initialize(@folder : String, @parents : Array(String), @change : String, @author : Person, @committer : Person, @message : String)
   end
 
   def title : String
@@ -88,92 +154,28 @@ pub class Commit
 
   def encode : String
     String.build do |io|
-      io << "tree " << @tree << "\n"
-      @parents.each { |parent| io << "parent " << parent << "\n" }
-      io << "author " << @author.to_line << "\n"
-      io << "committer " << @committer.to_line << "\n\n" << @message
+      io << from_hex(@folder)
+      write_varint(io, @parents.size.to_i64)
+      @parents.each { |parent| io << from_hex(parent) }
+      io << from_hex(@change)
+      @author.write(io)
+      @committer.write(io)
+      write_text(io, @message)
     end
   end
 
-  def self.parse(data : String) : Commit | GitError
-    tree = ""
+  def self.parse(data : String) : Commit | DalError
+    reader = Reader.new(data)
+    folder = reader.id!
+    count = reader.varint!
+    return DalError.new("commit has too many parents") if count > 64
     parents = [] of String
-    author = Signature.new("", "", 0_i64)
-    committer = author
-    pos = 0
-    while pos < data.bytesize
-      stop = data.byte_index("\n", pos) || data.bytesize
-      if stop == pos
-        pos += 1
-        break
-      end
-      line = data[pos, stop - pos]
-      pos = stop + 1
-      if line.starts_with?("tree ")
-        tree = line[5, line.bytesize - 5]
-      elsif line.starts_with?("parent ")
-        parents << line[7, line.bytesize - 7]
-      elsif line.starts_with?("author ")
-        author = Signature.parse(line[7, line.bytesize - 7])
-      elsif line.starts_with?("committer ")
-        committer = Signature.parse(line[10, line.bytesize - 10])
-      end
-    end
-    return GitError.new("malformed commit") unless oid?(tree) && parents.all? { |parent| oid?(parent) }
-    message = pos < data.bytesize ? data[pos, data.bytesize - pos] : ""
-    Commit.new(tree, parents, author, committer, message)
+    count.to_i32.times { parents << reader.id! }
+    change = to_hex(reader.bytes(16_i64)!)
+    author = Person.read(reader)!
+    committer = Person.read(reader)!
+    message = reader.text!
+    return DalError.new("trailing data in commit") unless reader.done?
+    Commit.new(folder, parents, change, author, committer, message)
   end
-end
-
-pub def hash_object(kind : String, data : String) : String
-  SHA1.new.update("#{kind} #{data.bytesize}\0").update(data).hexfinal
-end
-
-pub def parse_tree(data : String) : Array(TreeEntry) | GitError
-  entries = [] of TreeEntry
-  pos = 0
-  while pos < data.bytesize
-    space = data.byte_index(" ", pos)
-    return GitError.new("malformed tree") unless space
-    stop = data.byte_index("\0", space)
-    return GitError.new("malformed tree") if stop.nil? || stop + 21 > data.bytesize
-    # some old writers pad the directory mode with a zero
-    mode = data[pos, space - pos].lstrip('0')
-    entries << TreeEntry.new(mode, data[space + 1, stop - space - 1], to_hex(data, stop + 1))
-    pos = stop + 21
-  end
-  entries
-end
-
-# Git sorts a directory as if its name ended in a slash.
-pub def encode_tree(entries : Array(TreeEntry)) : String
-  ordered = entries.sorted_by { |entry| entry.tree? ? entry.name + "/" : entry.name }
-  String.build do |io|
-    ordered.each do |entry|
-      io << entry.mode << " " << entry.name << "\0" << from_hex(entry.oid)
-    end
-  end
-end
-
-# What an annotated tag points at, and the kind of that object.
-pub def parse_tag(data : String) : {String, String} | GitError
-  lines = data.split("\n", 3)
-  if lines.size >= 2 && lines[0].starts_with?("object ") && lines[1].starts_with?("type ")
-    target = lines[0][7, lines[0].bytesize - 7]
-    return {target, lines[1][5, lines[1].bytesize - 5]} if oid?(target)
-  end
-  GitError.new("malformed tag")
-end
-
-# A tree can come from anyone, so a name that would leave the worktree or land in .git is refused.
-pub def safe_name?(name : String) : Bool
-  return false if name.empty? || name == "." || name == ".."
-  return false if name.includes?("/") || name.includes?("\\") || name.includes?("\0")
-  folded = String.build { |io| name.each_byte { |b| io.write_byte(b >= 65_u8 && b <= 90_u8 ? b + 32_u8 : b) } }
-  folded = folded.rstrip(". ")
-  !(folded == ".git" || folded == "git~1" || folded.starts_with?(".git:"))
-end
-
-pub def safe_path?(path : String) : Bool
-  !path.empty? && path.split('/').all? { |part| safe_name?(part) }
 end

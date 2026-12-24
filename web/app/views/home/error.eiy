@@ -1,0 +1,1 @@
+<h1><%= code %></h1><p><%= reason %></p><a href="/">Back to Dal</a>

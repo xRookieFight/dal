@@ -1,0 +1,18 @@
+<h1><a href="/<%= viewer_name %>"><%= viewer_name %></a> / Account</h1>
+<h2>Access tokens</h2>
+<% keys.each do |key| %>
+<form class="row" method="post" action="/tokens/<%= key.id %>"><%= raw(csrf_field) %>
+<strong><%= key.name %></strong>
+<span>Last used <%= key.used == 0 ? "never" : Time.from_unix(key.used).to_s %></span>
+<span>Expires <%= key.expires == 0 ? "never" : Time.from_unix(key.expires).to_s %></span>
+<button class="danger">Revoke</button></form>
+<% end %>
+<form method="post" action="/tokens"><%= raw(csrf_field) %>
+<label>Token name<input name="name" maxlength="80" required></label>
+<label>Lifetime in days, optional<input name="days" type="number" min="1" max="3650"></label>
+<button>Create token</button></form>
+<h2>Change password</h2>
+<form method="post"><%= raw(csrf_field) %>
+<label>Current password<input name="current" type="password" autocomplete="current-password" required></label>
+<label>New password<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+<button>Change password</button></form>

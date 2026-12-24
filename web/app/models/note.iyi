@@ -1,0 +1,12 @@
+# Columns of notes (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   ticket_id   Int64
+#   author      String
+#   version     Int64
+#   verdict     String
+#   path        String
+#   line        Int64
+#   body        String
+#   created_at  Time
+class Note < ApplicationRecord
+end

@@ -1,0 +1,19 @@
+<%= render "_header.eiy" %>
+<h2>Settings</h2>
+<form method="post"><%= raw(csrf_field) %>
+<label>Repository name<input name="repository" value="<%= @project.name %>" required></label>
+<label>Description<input name="description" value="<%= @project.description %>"></label>
+<label>Default branch<input name="branch" value="<%= table.branch %>" required></label>
+<label><input type="checkbox" name="hidden" value="1" <%= @project.hidden ? "checked" : "" %>> Private repository</label>
+<label><input type="checkbox" name="unlocked" value="1" <%= @project.unlocked ? "checked" : "" %>> Allow force pushes and deletion of the default branch</label>
+<button>Save settings</button></form>
+<h2>Collaborators</h2>
+<% members.each do |member| %><div class="row"><strong><%= member.username %></strong><span><%= member.access %></span></div><% end %>
+<form method="post" action="<%= @project.url %>/members"><%= raw(csrf_field) %>
+<label>Username<input name="username" required></label>
+<label>Access<select name="access"><option>read</option><option>write</option><option>admin</option><option>remove</option></select></label>
+<button>Update collaborator</button></form>
+<h2>Delete repository</h2>
+<form method="post" action="<%= @project.url %>/delete"><%= raw(csrf_field) %>
+<label>Type <strong><%= @project.name %></strong> to delete all data permanently<input name="confirmation" required></label>
+<button class="danger">Delete repository</button></form>

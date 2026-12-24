@@ -1,0 +1,11 @@
+<% content_for "title" do %><%= @project.owner %> / <%= @project.name %><% end %>
+<h1><a href="/<%= @project.owner %>"><%= @project.owner %></a> / <a href="<%= @project.url %>" <% if env.request.path == @project.url + "" %>aria-current="page"<% end %>><%= @project.name %></a> <small><%= @project.hidden ? "Private" : "Public" %></small></h1>
+<nav class="tabs">
+<a href="<%= @project.url %>" <% if env.request.path == @project.url + "" %>aria-current="page"<% end %>>Files</a>
+<a href="<%= @project.url %>/commits" <% if env.request.path == @project.url + "/commits" %>aria-current="page"<% end %>>Commits</a>
+<a href="<%= @project.url %>/refs" <% if env.request.path == @project.url + "/refs" %>aria-current="page"<% end %>>Branches and tags</a>
+<a href="<%= @project.url %>/compare" <% if env.request.path == @project.url + "/compare" %>aria-current="page"<% end %>>Compare</a>
+<a href="<%= @project.url %>/issues" <% if env.request.path == @project.url + "/issues" %>aria-current="page"<% end %>>Issues</a>
+<a href="<%= @project.url %>/reviews" <% if env.request.path == @project.url + "/reviews" %>aria-current="page"<% end %>>Reviews</a>
+<% if @level == 3 %><a href="<%= @project.url %>/settings" <% if env.request.path == @project.url + "/settings" %>aria-current="page"<% end %>>Settings</a><% end %>
+</nav>

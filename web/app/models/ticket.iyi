@@ -1,0 +1,19 @@
+# Columns of tickets (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   project_id  Int64
+#   number      Int64
+#   author      String
+#   title       String
+#   body        String
+#   labels      String
+#   target      String
+#   state       String
+class Ticket < ApplicationRecord
+  def review? : Bool
+    !target.empty?
+  end
+
+  def link : String
+    (review? ? "/reviews/" : "/issues/") + number.to_s
+  end
+end

@@ -1,0 +1,9 @@
+# Columns of revisions (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id         Int64
+#   ticket_id  Int64
+#   version    Int64
+#   base       String
+#   tip        String
+#   changes    String
+class Revision < ApplicationRecord
+end

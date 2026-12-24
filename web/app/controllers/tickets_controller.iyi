@@ -1,0 +1,158 @@
+import dal/engine/merge::{merge_commits}
+
+class TicketsController < ApplicationController
+  before_action :load_project
+  before_action :authenticate_user!, only: [:create_issue, :edit_issue, :edit_review]
+  @stack : Array(LogEntry) = [] of LogEntry
+  @latest : Int64 = 0_i64
+  @version : Int64 = 0_i64
+
+  def issues
+    listing(false)
+  end
+
+  def reviews
+    listing(true)
+  end
+
+  def listing(reviews : Bool)
+    tickets = Ticket.project_id(@project.id).order_desc(:number).all!.select { |item| item.review? == reviews }
+    render "projects/list"
+  end
+
+  def create_issue
+    title = params[:title].strip
+    return problem("Check the title, description and labels.") if title.empty? || title.bytesize > 200 || params[:body].bytesize > 20000 || params[:labels].bytesize > 200
+    lock = File.open?(@project.path + "/web.lock", "a")
+    return problem("Repository unavailable.", 503) unless lock.is_a?(IyiIO)
+    defer lock.close
+    return problem("Cancelled.", 503) if lock.flock_exclusive
+    item = Ticket.create(project_id: @project.id, number: @project.next_number!, author: viewer_name, title: title, body: params[:body], labels: params[:labels], state: "open")!
+    redirect_to @project.url + item.link
+  end
+
+  def find_ticket(review : Bool)
+    item = Ticket.where(project_id: @project.id, number: params[:number].to_i64? || 0_i64).first!
+    return NotFound.new("Ticket") unless item.review? == review
+    item
+  end
+
+  def issue
+    show_ticket(false)
+  end
+
+  def review
+    show_ticket(true)
+  end
+
+  def show_ticket(review : Bool)
+    item = find_ticket(review)!
+    versions = Revision.ticket_id(item.id).order_desc(:version).all!
+    if review
+      newest = versions.first? || return NotFound.new("Version")
+      @latest = newest.version
+      @version = params[:v].empty? ? @latest : (params[:v].to_i64? || 0_i64)
+      selected = versions.find { |v| v.version == @version } || return NotFound.new("Version")
+      repo = Repository.open(@project.path)
+      return problem("Repository unavailable.", 503) if repo.is_a?(DalError)
+      defer repo.close
+      stack = repo.log([selected.tip], [selected.base], 1000)
+      return problem(stack.message) if stack.is_a?(DalError)
+      @stack = stack
+      base = selected.base
+      unless params[:against].empty?
+        other = versions.find { |v| v.version.to_s == params[:against] } || return NotFound.new("Version")
+        base = other.tip
+      end
+      result = differences(repo, base, selected.tip)
+      return problem(result.message) if result.is_a?(DalError)
+    end
+    notes = Note.ticket_id(item.id).order(:id).all!
+    render "projects/ticket"
+  end
+
+  def edit_issue
+    change(false)
+  end
+
+  def edit_review
+    change(true)
+  end
+
+  def change(review : Bool)
+    lock = File.open?(@project.path + "/web.lock", "a")
+    return problem("Repository unavailable.", 503) unless lock.is_a?(IyiIO)
+    defer lock.close
+    return problem("Cancelled.", 503) if lock.flock_exclusive
+    item = find_ticket(review)!
+    operation = params[:operation]
+    version = 0_i64
+    if review
+      version = params[:v].to_i64? || 0_i64
+      selected = Revision.where(ticket_id: item.id, version: version).first!
+      if operation == "land"
+        return Forbidden.new unless @level >= 2
+        newest = Revision.ticket_id(item.id).order_desc(:version).first!
+        return problem("Reload the current version.", 409) unless item.state == "open" && version == newest.version
+        result = land(item, selected)
+        return problem(result.message, 409) if result.is_a?(DalError)
+        item.update(state: "landed")!
+        return redirect_to @project.url + item.link
+      end
+      unless params[:path].empty?
+        result = check_line(selected, params[:path], params[:line].to_i? || 0)
+        return problem(result.message) if result.is_a?(DalError)
+      end
+    end
+    case operation
+    when "close", "reopen", "labels"
+      return Forbidden.new unless @level >= 2 || item.author == viewer_name
+      return problem("A landed review is final.") if item.state == "landed"
+      if operation == "labels"
+        return problem("Invalid labels.") if review || params[:labels].bytesize > 200
+        item.update(labels: params[:labels])!
+      else
+        item.update(state: operation == "close" ? "closed" : "open")!
+      end
+    when "comment", "approve", "request changes"
+      verdict = operation == "comment" ? "" : operation
+      return Forbidden.new unless verdict.empty? || (review && item.state == "open")
+      body = params[:body].strip
+      return problem("Enter a comment up to 20000 bytes.") if (body.empty? && verdict.empty?) || body.bytesize > 20000
+      path = review ? params[:path] : ""
+      line = path.empty? ? 0_i64 : (params[:line].to_i64? || 0_i64)
+      Note.create(ticket_id: item.id, version: version, author: viewer_name, path: path, line: line, body: body, verdict: verdict)!
+    else
+      return problem("Unknown action.")
+    end
+    redirect_to @project.url + item.link
+  end
+
+  def check_line(selected : Revision, path : String, line : Int32) : Nil | DalError
+    invalid = DalError.new("Choose a file and line in this version.")
+    return invalid if path.bytesize > 4096 || line < 1
+    repo = Repository.open(@project.path)!
+    defer repo.close
+    commit = repo.objects.commit(selected.tip)!
+    file = repo.lookup(commit.folder, path)! || return invalid
+    return invalid if file.folder?
+    data = repo.objects.file(file.id)!
+    return invalid if data.empty? || line > data.count('\n') + (data.ends_with?("\n") ? 0 : 1)
+    nil
+  end
+
+  def land(item : Ticket, selected : Revision) : Nil | DalError
+    repo = Repository.open(@project.path)!
+    defer repo.close
+    current = repo.refs.table![item.target]? || return DalError.new("The target branch was deleted.")
+    tip = selected.tip
+    return nil if repo.ancestor?(tip, current)!
+    unless repo.ancestor?(current, tip)!
+      merged = merge_commits(repo, current, tip, item.target, "review")!.merged
+      return DalError.new("Conflicting files: " + merged.conflicts.join(", ")) unless merged.conflicts.empty?
+      tip = repo.write_commit(repo.write_folder(merged.files), [current, tip], Repository.person(viewer_name, ""), "Land review ##{item.number}: #{item.title}")
+    end
+    repo.refs.update([RefChange.new(item.target, current, tip)], viewer_name, "land review #{item.number}")!
+    nil
+  end
+end

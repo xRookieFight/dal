@@ -1,0 +1,106 @@
+import dal/engine/wire::{answer_refs, answer_fetch, answer_objects, answer_push, admit, PushRequest}
+
+class ProtocolController < ApplicationController
+  def refs
+    handle
+  end
+
+  def fetch
+    handle
+  end
+
+  def objects
+    handle
+  end
+
+  def push
+    handle
+  end
+
+  def review
+    handle
+  end
+
+  def fail_request(code : Int32, message : String) : String
+    status(code)
+    env.response.content_type = "text/plain; charset=utf-8"
+    message + "\n"
+  end
+
+  def handle : String
+    env.response.headers["Cache-Control"] = "no-store"
+    result = transfer
+    return fail_request(400, result.message) if result.is_a?(DalError)
+    return fail_request(503, "storage unavailable") unless result.is_a?(String)
+    result
+  end
+
+  def transfer
+    viewer = Credential.identify(env.request.headers["Authorization"]? || "")!
+    item = Project.where(owner: params[:owner], name: params[:name]).first?!
+    return fail_request(404, "repository not found") unless item && item.level(viewer)! > 0
+    write = action == "push" || action == "review"
+    return fail_request(401, "sign in first") if write && viewer.empty?
+    return fail_request(403, "write access required") if action == "push" && item.level(viewer)! < 2
+    repo = Repository.open(item.path)!
+    defer repo.close
+    env.response.content_type = "application/x-dal"
+    body = env.request.body
+    return answer_refs(repo) if action == "refs"
+    return answer_fetch(repo, body) if action == "fetch"
+    return answer_objects(repo, body) if action == "objects"
+    request = PushRequest.parse(body)!
+    lock = File.open?(item.path + "/web.lock", "a")
+    return fail_request(503, "repository unavailable") unless lock.is_a?(IyiIO)
+    defer lock.close
+    return fail_request(503, "cancelled") if lock.flock_exclusive
+    item = Project.find?(item.id)! || return fail_request(404, "repository not found")
+    return fail_request(404, "repository not found") if item.level(viewer)! == 0
+    return fail_request(403, "write access required") if action == "push" && item.level(viewer)! < 2
+    table = repo.refs.table!
+    if action == "review"
+      env.response.content_type = "text/plain; charset=utf-8"
+      return submit(repo, item, viewer, request)
+    end
+    unless item.unlocked
+      request.changes.each do |change|
+        next unless change.name == table.head
+        if !change.new || (change.old && request.options["force"]? == "yes")
+          return fail_request(403, "the default branch is protected")
+        end
+      end
+    end
+    result = answer_push(repo, request, viewer)!
+    # nothing else here ever turns a long journal into a pack
+    repo.tidy!
+    result
+  end
+
+  def submit(repo : Repository, item : Project, viewer : String, request : PushRequest)
+    return DalError.new("send one branch") unless request.changes.size == 1
+    update = request.changes.first
+    target = update.name
+    base = update.old
+    tip = update.new
+    return DalError.new("target moved, fetch first") unless base && tip && target.starts_with?("heads/") && repo.refs.table![target]? == base
+    admit(repo, request.pack, [tip])!
+    stack = repo.log([tip], [base], 1001)!
+    return DalError.new("send between 1 and 1000 commits") if stack.empty? || stack.size > 1000
+    changes = stack.map { |entry| entry.commit.change }
+    match = nil.as(Ticket?)
+    Ticket.where(project_id: item.id, author: viewer, target: target, state: "open").all!.each do |candidate|
+      if Revision.ticket_id(candidate.id).all!.any? { |rev| rev.changes.split(' ').any? { |id| changes.includes?(id) } }
+        match = candidate
+        break
+      end
+    end
+    title = stack.first.commit.title
+    return DalError.new("commit title too long") if title.bytesize > 500
+    ticket = match || Ticket.create(project_id: item.id, number: item.next_number!, author: viewer, title: title, target: target, state: "open")!
+    version = Revision.ticket_id(ticket.id).count! + 1_i64
+    ref = "reviews/#{ticket.number}/#{version}"
+    repo.refs.update([RefChange.new(ref, nil, tip)], viewer, "review #{ticket.number}")!
+    Revision.create(ticket_id: ticket.id, version: version, base: base, tip: tip, changes: changes.join(" "))!
+    (Program.env("APP_URL") || "http://127.0.0.1:3000").chomp('/') + item.url + ticket.link + "\n"
+  end
+end

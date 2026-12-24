@@ -1,0 +1,5 @@
+<%= render "_header.eiy" %>
+<div class="row"><strong><%= path %></strong><a href="<%= @project.url %>/commits?rev=<%= id %>&amp;path=<%= encode(path) %>">File history</a><a href="<%= @project.url %>/raw?rev=<%= id %>&amp;path=<%= encode(path) %>">Download raw</a></div>
+<% if readable?(data) %>
+<pre><% data.split('\n').each_with_index do |line, i| %><span class="line" id="L<%= i + 1 %>"><a href="#L<%= i + 1 %>"><%= i + 1 %></a><%= line %></span><% end %></pre>
+<% else %><p>Preview unavailable for binary or large files.</p><% end %>

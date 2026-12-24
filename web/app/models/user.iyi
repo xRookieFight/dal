@@ -1,0 +1,18 @@
+# Columns of users (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id                  Int64
+#   username            String
+#   encrypted_password  String
+#   created_at          Time
+#   updated_at          Time
+class User < ApplicationRecord
+  authentication :password, authentication_key: :username
+
+  def self.allowed?(name : String) : Bool
+    return false if ["users", "account", "up", "new", "assets", "search", "tokens", "files", "dal"].includes?(name)
+    return false if name.empty? || name.bytesize > 40 || name.starts_with?("-") || name.ends_with?("-") || name.includes?("--")
+    name.each_char do |c|
+      return false unless ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || c == '-'
+    end
+    true
+  end
+end

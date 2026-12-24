@@ -1,0 +1,8 @@
+<% label = registering ? "Sign up" : "Sign in" %>
+<% content_for "title" do %><%= label %><% end %>
+<h1><%= label %></h1>
+<form method="post"><%= raw(csrf_field) %>
+<label>Username<input name="username" autocomplete="username" maxlength="40" required></label>
+<% if registering %><p>Use lowercase letters, digits and single hyphens between words.</p><% end %>
+<label>Password<input name="password" type="password" autocomplete="<%= registering ? "new-password" : "current-password" %>" minlength="8" required></label>
+<button><%= label %></button></form>

@@ -1,0 +1,7 @@
+# Columns of memberships (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   project_id  Int64
+#   username    String
+#   access      String
+class Membership < ApplicationRecord
+end

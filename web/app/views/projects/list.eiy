@@ -1,0 +1,15 @@
+<%= render "_header.eiy" %>
+<h2><%= reviews ? "Reviews" : "Issues" %></h2>
+<% if reviews %><p>Send commits with <code>dal review</code>. Amend and send again to add a version.</p><% end %>
+<% if tickets.empty? %><p>Nothing here yet.</p><% end %>
+<% tickets.each do |item| %>
+<div class="row"><a href="<%= @project.url + item.link %>">#<%= item.number %> <%= item.title %></a><span><%= item.labels %></span><span><%= item.author %></span><strong><%= item.state %></strong></div>
+<% end %>
+<% if user_signed_in? && !reviews %>
+<h2>New issue</h2>
+<form method="post"><%= raw(csrf_field) %>
+<label>Title<input name="title" maxlength="200" required></label>
+<label>Description<textarea name="body" maxlength="20000"></textarea></label>
+<label>Labels, separated by commas<input name="labels" maxlength="200"></label>
+<button>Open issue</button></form>
+<% end %>

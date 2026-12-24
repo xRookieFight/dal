@@ -1,0 +1,5 @@
+<%= render "_header.eiy" %>
+<h2>Compare revisions</h2>
+<form class="row"><label>From<input name="from" value="<%= params[:from] %>" required></label>
+<label>To<input name="to" value="<%= params[:to] %>" required></label><button>Compare</button></form>
+<%= render "_diff.eiy" %>

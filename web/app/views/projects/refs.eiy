@@ -1,0 +1,6 @@
+<%= render "_header.eiy" %>
+<% ["heads/", "tags/"].each do |prefix| %>
+<h2><%= prefix == "heads/" ? "Branches" : "Tags" %></h2>
+<% table.under(prefix).each do |row| %>
+<div class="row"><a href="<%= @project.url %>?rev=<%= encode(row[0]) %>"><%= row[0].partition("/")[2] %></a><%= row[0] == table.head ? "Default" : "" %><a href="commits?rev=<%= encode(row[0]) %>"><code><%= row[1][0, 10] %></code></a></div>
+<% end %><% end %>

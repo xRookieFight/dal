@@ -1,0 +1,29 @@
+<%= render "_header.eiy" %>
+<% unless @project.description.empty? %><p><%= @project.description %></p><% end %>
+<div class="tools">
+<details class="branches"><summary><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="3" r="2"/><circle cx="12" cy="3" r="2"/><circle cx="4" cy="13" r="2"/><path d="M4 5v6m8-6q0 4-4 4t-4 2"/></svg><%= label %></summary>
+<div><% branches.each do |pair| %><a href="<%= @project.url %>?rev=<%= encode(pair[0]) %>"><%= pair[0].partition("/")[2] %></a><% end %></div></details>
+<a href="<%= @project.url %>/refs"><strong><%= branches.size %></strong> <%= branches.size == 1 ? "branch" : "branches" %></a>
+<a href="<%= @project.url %>/refs"><strong><%= tags.size %></strong> <%= tags.size == 1 ? "tag" : "tags" %></a>
+<a class="history" href="<%= @project.url %>/commits?rev=<%= id %>"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v4h4M2 6a6.3 6.3 0 1 1 .3 5M8 4v4l3 2"/></svg><%= count > 1000 ? "1000+" : count.to_s %> <%= count == 1 ? "commit" : "commits" %></a>
+</div>
+<% unless path.empty? %><p><a href="?rev=<%= id %>"><%= @project.name %></a> / <%= path %> · <a href="<%= @project.url %>/commits?rev=<%= id %>&amp;path=<%= encode(path) %>">Folder history</a></p><% end %>
+<section class="tree" aria-label="Files and latest commits">
+<div class="latest">
+<strong><%= commit.author.name %></strong>
+<a class="subject" href="<%= @project.url %>/commit?rev=<%= id %>"><%= commit.title %></a>
+<a href="<%= @project.url %>/commit?rev=<%= id %>"><code><%= id[0, 9] %></code></a>
+<time title="<%= Time.from_unix(commit.committer.time) %>"><%= age(commit.committer.time) %></time>
+</div>
+<% entries.each do |file| %>
+<% last = changes[file.name] %>
+<% full = path.empty? ? file.name : path + "/" + file.name %>
+<div class="entry">
+<a class="filename" href="?rev=<%= id %>&amp;path=<%= encode(full) %>">
+<% if file.folder? %><svg class="directory" viewBox="0 0 16 16" aria-label="Folder"><path d="M1 3q0-1 1-1h4l2 2h6q1 0 1 1v8q0 1-1 1H2q-1 0-1-1z"/></svg><% else %><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h6l4 4v9H3zM9 2v4h4"/></svg><% end %><span><%= file.name %></span></a>
+<a class="subject" href="<%= @project.url %>/commit?rev=<%= last.id %>" title="<%= last.commit.title %>"><%= last.commit.title %></a>
+<a class="age" aria-label="History for <%= file.name %>" href="<%= @project.url %>/commits?rev=<%= id %>&amp;path=<%= encode(full) %>"><time title="<%= Time.from_unix(last.commit.committer.time) %>"><%= age(last.commit.committer.time) %></time></a>
+</div>
+<% end %>
+</section>
+<% unless readme.empty? %><section class="readme"><h2>README</h2><pre class="prose"><%= readme %></pre></section><% end %>

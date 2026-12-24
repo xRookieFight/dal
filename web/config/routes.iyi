@@ -1,0 +1,52 @@
+import kurt/models/errors::{NotFound}
+import kurt/controllers/errors::{Forbidden}
+
+router.error NotFound do |env, err|
+  ApplicationController.new(env).problem("Page not found.", 404)
+end
+router.error 404 do |env|
+  ApplicationController.new(env).problem("Page not found.", 404)
+end
+router.error Forbidden do |env, err|
+  ApplicationController.new(env).problem("You do not have permission to do that.", 403)
+end
+router.error 500 do |env|
+  ApplicationController.new(env).problem("Something went wrong. Please try again.", 500)
+end
+
+root HomeController, :index
+get "/search", HomeController, :index
+get "/users/sign_in", AccountsController, :login
+post "/users/sign_in", AccountsController, :login
+get "/users/sign_up", AccountsController, :register
+post "/users/sign_up", AccountsController, :register
+post "/users/sign_out", AccountsController, :logout
+get "/account", AccountsController, :account
+post "/account", AccountsController, :password
+post "/tokens", AccountsController, :issue
+post "/tokens/:id", AccountsController, :revoke
+get "/new", ProjectsController, :new
+post "/new", ProjectsController, :create
+get "/:owner", HomeController, :profile
+get "/:owner/:name", SourcesController, :browse
+get "/:owner/:name/raw", SourcesController, :browse
+get "/:owner/:name/commits", SourcesController, :browse
+get "/:owner/:name/commit", SourcesController, :browse
+get "/:owner/:name/refs", SourcesController, :browse
+get "/:owner/:name/compare", SourcesController, :browse
+get "/:owner/:name/settings", ProjectsController, :settings
+post "/:owner/:name/settings", ProjectsController, :save
+post "/:owner/:name/members", ProjectsController, :member
+post "/:owner/:name/delete", ProjectsController, :destroy
+get "/:owner/:name/dal/refs", ProtocolController, :refs
+post "/:owner/:name/dal/fetch", ProtocolController, :fetch
+post "/:owner/:name/dal/objects", ProtocolController, :objects
+post "/:owner/:name/dal/push", ProtocolController, :push
+post "/:owner/:name/dal/review", ProtocolController, :review
+get "/:owner/:name/issues", TicketsController, :issues
+post "/:owner/:name/issues", TicketsController, :create_issue
+get "/:owner/:name/reviews", TicketsController, :reviews
+get "/:owner/:name/issues/:number", TicketsController, :issue
+get "/:owner/:name/reviews/:number", TicketsController, :review
+post "/:owner/:name/issues/:number", TicketsController, :edit_issue
+post "/:owner/:name/reviews/:number", TicketsController, :edit_review

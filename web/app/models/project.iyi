@@ -1,0 +1,35 @@
+# Columns of projects (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id           Int64
+#   owner        String
+#   name         String
+#   description  String
+#   hidden       Bool
+#   unlocked     Bool
+import db/db/errors::{DBError}
+
+class Project < ApplicationRecord
+  def url : String
+    "/#{owner}/#{name}"
+  end
+
+  def path : String
+    (Program.env("DAL_DATA") || "data") + "/#{id}"
+  end
+
+  def level(viewer : String) : Int32 | DBError
+    return 3 if owner == viewer && !viewer.empty?
+    unless viewer.empty?
+      if member = Membership.where(project_id: id, username: viewer).first?!
+        return 3 if member.access == "admin"
+        return 2 if member.access == "write"
+        return 1
+      end
+    end
+    hidden ? 0 : 1
+  end
+
+  def next_number : Int64 | DBError
+    last = Ticket.where(project_id: id).order_desc(:number).first?!
+    last ? last.number + 1 : 1_i64
+  end
+end

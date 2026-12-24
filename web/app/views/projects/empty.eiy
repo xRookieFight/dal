@@ -1,0 +1,4 @@
+<%= render "_header.eiy" %><p><%= @project.description %></p>
+<h2>No commits yet</h2>
+<pre>dal remote origin <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %><%= @project.url %>
+dal push</pre>

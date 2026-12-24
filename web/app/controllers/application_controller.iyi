@@ -1,0 +1,52 @@
+import dal/engine/repository::{Repository}
+
+class ApplicationController < Controller
+  @diffs : Array(FileDiff) = [] of FileDiff
+  @truncated : Bool = false
+
+  def differences(repo : Repository, base : String?, tip : String) : Nil | DalError
+    before, after = repo.split(base, tip)!
+    changes = compare_files(before, after)
+    budget = 524288
+    @truncated = changes.size > 100
+    changes.first(100).each do |change|
+      left = change.old
+      right = change.new
+      old = left ? repo.objects.file(left.id)! : ""
+      fresh = right ? repo.objects.file(right.id)! : ""
+      if old.bytesize > budget || fresh.bytesize > budget - old.bytesize || old.count('\n') + fresh.count('\n') > 5000
+        @truncated = true
+        next
+      end
+      budget -= old.bytesize + fresh.bytesize
+      @diffs << diff_texts(change, old, fresh)
+    end
+    nil
+  end
+
+  def encode(value : String) : String
+    URI.encode_www_form(value)
+  end
+
+  authentication_helpers User
+  @project : Project = Project.new
+  @level : Int32 = 0
+
+  def load_project
+    @project = Project.where(owner: params[:owner], name: params[:name]).first!
+    @level = @project.level(viewer_name)!
+    return NotFound.new("Project") if @level == 0
+    env.response.headers["Cache-Control"] = "private, no-store"
+    nil
+  end
+
+  def viewer_name : String
+    user = current_user
+    user ? user.username : ""
+  end
+
+  def problem(reason : String, code : Int32 = 422)
+    status(code)
+    render "home/error"
+  end
+end

@@ -1,0 +1,74 @@
+import std/random::{Random}
+
+class AccountsController < ApplicationController
+  before_action :authenticate_user!, except: [:login, :register]
+
+  def login
+    authenticate(false)
+  end
+
+  def register
+    authenticate(true)
+  end
+
+  def authenticate(registering : Bool)
+    return render "accounts/login" if env.request.method == "GET"
+    return TooManyRequests.new if rate_limited?((env.request.remote_address || "") + action)
+    name = params[:username]
+    return problem("Invalid username.") if name.bytesize > 40
+    secret = params[:password]
+    return problem("Use 8 to 72 bytes for your password.") unless valid_secret?(secret)
+    if registering
+      return problem("Choose a different username.") unless User.allowed?(name) && !User.username(name).first?!
+      user = User.new(username: name, password: secret)
+      return problem("Unable to register.") unless user.save!
+      sign_in(user)!
+    else
+      found = User.authenticate(name, secret)!
+      return problem("Incorrect username or password.", 401) unless found.is_a?(User)
+      sign_in(found)!
+    end
+    redirect_to "/"
+  end
+
+  def valid_secret?(value : String) : Bool
+    value.bytesize >= 8 && value.bytesize <= 72 && !value.includes?("\0")
+  end
+
+  def logout
+    sign_out(current_user)!
+    redirect_to "/"
+  end
+
+  def password
+    user = current_user || return Unauthorized.new
+    return problem("Check your current password.") unless valid_secret?(params[:current]) && user.valid_password?(params[:current])
+    return problem("Use 8 to 72 bytes for your password.") unless valid_secret?(params[:password])
+    user.password = params[:password]
+    return problem("Unable to save password.") unless user.save!
+    sign_in(user)!
+    redirect_to "/account", notice: "Password changed."
+  end
+
+  def account
+    keys = Credential.username(viewer_name).all!
+    render "accounts/account"
+  end
+
+  def issue
+    days = params[:days].empty? ? 0 : (params[:days].to_i? || -1)
+    name = params[:name].strip
+    return problem("Enter a name and a valid lifetime.") if name.empty? || name.bytesize > 80 || days < 0 || days > 3650
+    token = Random::Secure.hex(32)
+    expires = days == 0 ? 0_i64 : Time.utc.to_unix + days.to_i64 * 86400
+    Credential.create(username: viewer_name, name: name, digest: Credential.hash_token(token), expires: expires)!
+    env.response.headers["Cache-Control"] = "no-store"
+    render "accounts/token"
+  end
+
+  def revoke
+    key = Credential.where(username: viewer_name, id: params[:id].to_i64? || 0_i64).first!
+    key.destroy!
+    redirect_to "/account"
+  end
+end

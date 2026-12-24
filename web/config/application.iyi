@@ -1,0 +1,10 @@
+import std/random::{Random}
+
+SECRET = session_secret(Random::Secure.hex(32))
+config.host = Program.env("DAL_HOST") || "127.0.0.1"
+config.max_request_body_size = (Program.env("DAL_BODY_BYTES") || "").to_i? || 536870912
+use SecurityHeadersHandler.new(content_security_policy: "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", strict_transport_security: production? ? "max-age=31536000" : nil), 0
+use SessionHandler.new(SECRET, secure: production?)
+csrf = CSRFHandler.new
+csrf.exclude(["/:owner/:name/dal/fetch", "/:owner/:name/dal/objects", "/:owner/:name/dal/push", "/:owner/:name/dal/review"], "POST")
+use csrf

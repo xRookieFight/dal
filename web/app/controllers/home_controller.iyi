@@ -1,0 +1,33 @@
+class HomeController < ApplicationController
+  def index
+    listing("")
+  end
+
+  def profile
+    user = User.username(params[:owner]).first!
+    listing(user.username)
+  end
+
+  def listing(owner : String)
+    viewer = viewer_name
+    search = env.request.path == "/search"
+    query = params[:q].downcase
+    return problem("Search text is too long.") if query.bytesize > 100
+    projects = [] of Project
+    reviews = [] of {Project, Ticket}
+    Project.order_desc(:id).all!.each do |project|
+      next unless owner.empty? || owner == project.owner
+      next if search && !project.name.downcase.includes?(query)
+      next if project.level(viewer)! == 0
+      if !search && owner.empty? && !viewer.empty?
+        mine = project.owner == viewer || Membership.where(project_id: project.id, username: viewer).first?!
+        Ticket.where(project_id: project.id, state: "open").all!.each do |ticket|
+          reviews << {project, ticket} if ticket.review? && (mine || ticket.author == viewer)
+        end
+        next unless mine
+      end
+      projects << project
+    end
+    render "home/index"
+  end
+end

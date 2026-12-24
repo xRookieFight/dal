@@ -1,0 +1,149 @@
+import std/uri::{URI}
+import dal/engine/bytes::{binary?}
+import dal/engine/diff::{FileDiff, compare_files, diff_texts}
+import dal/engine/objects::{Entry}
+import dal/engine/repository::{LogEntry}
+
+class SourcesController < ApplicationController
+  before_action :load_project
+
+  def browse
+    repo = Repository.open(@project.path)
+    return problem("Repository unavailable.", 503) if repo.is_a?(DalError)
+    defer repo.close
+    result = display(repo)
+    return problem(result.message, 404) if result.is_a?(DalError)
+    result
+  end
+
+  def display(repo : Repository)
+    table = repo.refs.table!
+    section = env.request.path.split('/')[3]? || ""
+    revision = params[:rev]
+    return problem("Invalid revision.") if revision.bytesize > 300
+    return render "projects/refs" if section == "refs"
+    if section == "compare"
+      if !params[:from].empty? && !params[:to].empty?
+        return problem("Invalid revision.") if params[:from].bytesize > 300 || params[:to].bytesize > 300
+        differences(repo, repo.resolve(params[:from])!, repo.resolve(params[:to])!)!
+      end
+      return render "projects/compare"
+    end
+    if revision.empty? && !table.commit
+      return render "projects/empty"
+    end
+    id = repo.resolve(revision.empty? ? "@" : revision)!
+    commit = repo.objects.commit(id)!
+    path = params[:path]
+    return problem("Path too long.") if path.bytesize > 4096
+    if section == "commits"
+      page = (params[:page].to_i? || 1).clamp(1, 100000)
+      skip = (page - 1) * 30
+      entries = path.empty? ? repo.log([id], [] of String, 31, skip)! : path_history(repo, id, path, skip)!
+      return render "projects/history"
+    end
+    if section == "commit"
+      differences(repo, commit.parents.first?, id)!
+      return render "projects/commit"
+    end
+    folder = commit.folder
+    unless path.empty?
+      entry = repo.lookup(folder, path)! || return DalError.new("Path not found")
+      unless entry.folder?
+        data = repo.objects.file(entry.id)!
+        if section == "raw"
+          env.response.headers["Content-Disposition"] = "attachment; filename=download"
+          env.response.content_type = "application/octet-stream"
+          return data
+        end
+        return render "projects/file"
+      end
+      folder = entry.id
+    end
+    entries = repo.objects.folder(folder)!.sorted_by { |file| (file.folder? ? "0" : "1") + file.name }
+    changes = last_changes(repo, LogEntry.new(id, commit), path, folder, entries)!
+    branches = table.under("heads/")
+    tags = table.under("tags/")
+    reference = revision.empty? ? table.head : revision
+    label = reference.starts_with?("heads/") ? reference.partition("/")[2] : reference
+    label = id[0, 10] if label == id
+    count = repo.log([id], [] of String, 1001)!.size
+    readme = ""
+    entries.each do |file|
+      if !file.folder? && ["readme.md", "readme", "readme.txt"].includes?(file.name.downcase)
+        data = repo.objects.file(file.id)!
+        readme = data if readable?(data)
+        break
+      end
+    end
+    render "projects/show"
+  end
+
+  def last_changes(repo : Repository, current : LogEntry, path : String, folder : String, entries : Array(Entry)) : Hash(String, LogEntry) | DalError
+    pending = entries.dup
+    changes = {} of String => LogEntry
+    # Compare a directory once per parent, regardless of how many names still need a date.
+    until pending.empty?
+      parent = current.commit.parents.first?
+      unless parent
+        pending.each { |file| changes[file.name] = current }
+        break
+      end
+      previous = repo.objects.commit(parent)!
+      dir = repo.lookup(previous.folder, path)!
+      unless dir && dir.folder?
+        pending.each { |file| changes[file.name] = current }
+        break
+      end
+      if dir.id != folder
+        prior = {} of String => Entry
+        repo.objects.folder(dir.id)!.each { |file| prior[file.name] = file }
+        pending = pending.select do |file|
+          same = file.same?(prior[file.name]?)
+          changes[file.name] = current unless same
+          same
+        end
+        folder = dir.id
+      end
+      current = LogEntry.new(parent, previous)
+    end
+    changes
+  end
+
+  def path_history(repo : Repository, id : String, path : String, skip : Int32) : Array(LogEntry) | DalError
+    history = [] of LogEntry
+    current = repo.objects.commit(id)!
+    file = repo.lookup(current.folder, path)!
+    while history.size < 31
+      parent = current.parents.first?
+      previous = parent ? repo.objects.commit(parent)! : nil
+      prior = previous ? repo.lookup(previous.folder, path)! : nil
+      unless file ? file.same?(prior) : prior.nil?
+        if skip > 0
+          skip -= 1
+        else
+          history << LogEntry.new(id, current)
+        end
+      end
+      break unless parent && previous
+      id = parent
+      current = previous
+      file = prior
+    end
+    history
+  end
+
+  def age(seconds : Int64) : String
+    diff = Time.utc.to_unix - seconds
+    return "just now" if diff >= 0 && diff < 60
+    return "#{diff // 60} min ago" if diff >= 60 && diff < 3600
+    return "#{diff // 3600} hr ago" if diff >= 3600 && diff < 86400
+    return "yesterday" if diff >= 86400 && diff < 172800
+    return "#{diff // 86400} days ago" if diff >= 172800 && diff < 604800
+    Time.from_unix(seconds).to_s("%Y-%m-%d")
+  end
+
+  def readable?(data : String) : Bool
+    data.bytesize <= 524288 && !binary?(data) && data.count('\n') <= 10000
+  end
+end

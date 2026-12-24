@@ -1,0 +1,5 @@
+import std/process::{Process, ProcessResult}
+
+result = Process.run("bash", ["test/remote.sh"])
+raise "Could not start the protocol test" unless result.is_a?(ProcessResult)
+raise result.stdout + result.stderr unless result.success?

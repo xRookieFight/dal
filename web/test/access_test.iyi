@@ -1,0 +1,23 @@
+assert User.allowed?("sample-1")
+["", "-a", "a-", "a--b", "a.b", "A", "new", "users", "a/b"].each { |name| assert !User.allowed?(name) }
+project = Project.create(owner: "owner", name: "hidden", hidden: true).as(Project)
+["read", "write", "admin"].each do |role|
+  Membership.create(project_id: project.id, username: role, access: role).as(Membership)
+end
+{"owner" => 3, "admin" => 3, "write" => 2, "read" => 1, "other" => 0, "" => 0}.each do |name, level|
+  assert project.level(name) == level
+end
+app = chain([SessionHandler.new("test session for access permission checks"), RouteHandler.new(routes)])
+assert dispatch(app, "GET", "/owner/hidden").response.status_code == 404
+assert dispatch(app, "GET", "/owner/hidden/dal/refs").response.status_code == 404
+assert dispatch(app, "GET", "/owner/missing/dal/refs").response.status_code == 404
+assert dispatch(app, "GET", "/owner/hidden").response.body == dispatch(app, "GET", "/owner/missing").response.body
+assert dispatch(app, "GET", "/owner/hidden/dal/refs").response.body == dispatch(app, "GET", "/owner/missing/dal/refs").response.body
+assert dispatch(app, "GET", "/owner/hidden/settings").response.status_code == 404
+assert dispatch(app, "GET", "/owner/hidden/issues").response.status_code == 404
+assert dispatch(app, "GET", "/owner/hidden/reviews/1").response.status_code == 404
+project.update(hidden: false).as(Bool)
+assert dispatch(app, "GET", "/owner/hidden/settings").response.status_code == 403
+assert dispatch(app, "POST", "/owner/hidden/dal/push").response.status_code == 401
+assert dispatch(app, "GET", "/owner/hidden/issues").response.status_code == 200
+assert project.level("") == 1

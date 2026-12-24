@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= yield_content "title" %> · Dal</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<header><nav>
+<a class="brand" href="/">Dal</a>
+<form action="/search"><input aria-label="Search repositories" type="search" name="q" placeholder="Find a repository"></form>
+<% if account_user = current_user %>
+<a href="/new">New repository</a><a href="/account"><%= account_user.username %></a>
+<form action="/users/sign_out" method="post"><%= raw(csrf_field) %><button class="link">Sign out</button></form>
+<% else %>
+<a href="/users/sign_in">Sign in</a><a href="/users/sign_up">Sign up</a>
+<% end %>
+</nav></header>
+<main>
+<% if notice = flash?("notice") %><p role="status"><%= notice %></p><% end %>
+<% if alert = flash?("alert") %><p role="alert"><%= alert %></p><% end %>
+<%= content %>
+</main>
+</body>
+</html>

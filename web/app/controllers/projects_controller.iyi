@@ -1,0 +1,104 @@
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/regex::{Regex}
+import dal/engine/errors::{DalError}
+import dal/engine/refs::{RefChange, valid_ref?}
+
+class ProjectsController < ApplicationController
+  before_action :authenticate_user!, only: [:new, :create]
+  before_action :load_project, except: [:new, :create]
+
+  def new
+    render "projects/new"
+  end
+
+  def valid_name?(name : String) : Bool
+    name.bytesize <= 80 && !!(/\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/ =~ name)
+  end
+
+  def create
+    name = params[:repository]
+    branch = params[:branch]
+    return problem("Invalid repository name or description.") unless valid_name?(name) && params[:description].bytesize <= 500
+    return problem("Invalid branch.") unless valid_ref?("heads/" + branch)
+    return problem("Repository already exists.") if Project.where(owner: viewer_name, name: name).first?!
+    item = Project.create(owner: viewer_name, name: name, description: params[:description], hidden: params[:hidden] == "1")!
+    repo = Repository.init(item.path, true, branch)
+    if repo.is_a?(DalError)
+      item.destroy!
+      return problem("Unable to initialize repository.", 503)
+    end
+    repo.close
+    redirect_to item.url
+  end
+
+  def settings
+    return Forbidden.new unless @level == 3
+    repo = Repository.open(@project.path)
+    return problem("Repository unavailable.", 503) if repo.is_a?(DalError)
+    defer repo.close
+    table = repo.refs.table
+    return problem("Unable to read branches.", 503) if table.is_a?(DalError)
+    members = Membership.project_id(@project.id).all!
+    render "projects/settings"
+  end
+
+  def save
+    return Forbidden.new unless @level == 3
+    name = params[:repository]
+    return problem("Invalid repository name or description.") unless valid_name?(name) && params[:description].bytesize <= 500
+    return problem("Repository already exists.") if name != @project.name && Project.where(owner: @project.owner, name: name).first?!
+    repo = Repository.open(@project.path)
+    return problem("Repository unavailable.", 503) if repo.is_a?(DalError)
+    defer repo.close
+    lock = File.open?(@project.path + "/web.lock", "a")
+    return problem("Repository unavailable.", 503) unless lock.is_a?(IyiIO)
+    defer lock.close
+    return problem("Cancelled.", 503) if lock.flock_exclusive
+    table = repo.refs.table
+    return problem("Unable to read branches.", 503) if table.is_a?(DalError)
+    head = "heads/" + params[:branch]
+    if head != table.head
+      return problem("Choose an existing branch.") unless table[head]?
+      result = repo.refs.update([] of RefChange, viewer_name, "set default branch", head)
+      return problem(result.message) if result.is_a?(DalError)
+    end
+    @project.update(name: name, hidden: params[:hidden] == "1", description: params[:description], unlocked: params[:unlocked] == "1")!
+    redirect_to @project.url
+  end
+
+  def member
+    return Forbidden.new unless @level == 3
+    name = params[:username]
+    access = params[:access]
+    return problem("Unknown collaborator.") if name == @project.owner || !User.username(name).first?!
+    return problem("Invalid permission.") unless ["read", "write", "admin", "remove"].includes?(access)
+    member = Membership.where(project_id: @project.id, username: name).first?!
+    if member
+      if access == "remove"
+        member.destroy!
+      else
+        member.update(access: access)!
+      end
+    elsif access != "remove"
+      Membership.create(project_id: @project.id, username: name, access: access)!
+    end
+    redirect_to @project.url + "/settings"
+  end
+
+  def destroy
+    return Forbidden.new unless @level == 3
+    return problem("Enter the repository name to confirm.") unless params[:confirmation] == @project.name
+    id = @project.id
+    path = @project.path
+    @project.destroy!
+    Membership.project_id(id).delete_all!
+    Ticket.project_id(id).all!.each do |ticket|
+      Revision.ticket_id(ticket.id).delete_all!
+      Note.ticket_id(ticket.id).delete_all!
+      ticket.destroy!
+    end
+    FileUtils.rm_rf(path)
+    redirect_to "/"
+  end
+end

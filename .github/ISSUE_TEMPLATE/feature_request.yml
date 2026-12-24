@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a change or new feature for Dal.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Remove tokens and private data. Report vulnerabilities privately.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Use case and tradeoffs
+    validations:
+      required: true

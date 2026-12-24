@@ -1,0 +1,21 @@
+"area: engine":
+  - changed-files:
+      - any-glob-to-any-file: ["engine/**"]
+"area: cli":
+  - changed-files:
+      - any-glob-to-any-file: ["cmd/**", "version.iyi"]
+"area: web":
+  - changed-files:
+      - any-glob-to-any-file: ["web/**"]
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file: [".github/**", "Dockerfile", "compose.yaml", "Makefile", "scripts/**"]
+"documentation":
+  - changed-files:
+      - any-glob-to-any-file: ["**/*.md", "docs/**"]
+"tests":
+  - changed-files:
+      - any-glob-to-any-file: ["tests/**"]
+"benchmarks":
+  - changed-files:
+      - any-glob-to-any-file: ["benchmarks/**"]

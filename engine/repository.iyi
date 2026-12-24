@@ -310,6 +310,48 @@ pub class Repository
     @objects.write(FOLDER, encode_folder(direct))
   end
 
+  # The same as write_folder for new, but only writes the folders in which it differs from old,
+  # whose root is given.
+  def patch_folder(root : String, old : Hash(String, Entry), new : Hash(String, Entry)) : String | DalError
+    changed = {} of String => Entry?
+    new.each { |path, entry| changed[path] = entry unless entry.same?(old[path]?) }
+    old.each_key { |path| changed[path] = nil unless new.has_key?(path) } if old.size != new.size || !changed.empty?
+    return root if changed.empty?
+    patch(root, changed)! || @objects.write(FOLDER, "")
+  end
+
+  # Nil when nothing is left in the folder.
+  private def patch(folder : String?, changed : Hash(String, Entry?)) : String? | DalError
+    entries = {} of String => Entry
+    @objects.folder(folder)!.each { |entry| entries[entry.name] = entry } if folder
+    below = {} of String => Hash(String, Entry?)
+    changed.each do |path, entry|
+      name, slash, rest = path.partition("/")
+      if !slash.empty?
+        group = below[name]?
+        unless group
+          group = {} of String => Entry?
+          below[name] = group
+        end
+        group[rest] = entry
+      elsif entry
+        entries[name] = Entry.new(entry.type, name, entry.id)
+      else
+        entries.delete(name)
+      end
+    end
+    below.each do |name, group|
+      before = entries[name]?
+      beside = before && before.folder? ? before.id : nil
+      if id = patch(beside, group)!
+        entries[name] = Entry.new(4, name, id)
+      elsif beside
+        entries.delete(name)
+      end
+    end
+    entries.empty? ? nil : @objects.write(FOLDER, encode_folder(entries.values))
+  end
+
   def write_file(data : String) : String
     @objects.write(FILE, data)
   end

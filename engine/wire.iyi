@@ -42,7 +42,8 @@ pub def answer_fetch(repo : Repository, request : String) : String | DalError
   open = Set(String).new
   repo.refs.table!.all.each { |name, id| open.add(id) if shared?(name) || name.starts_with?("reviews/") }
   want.each { |id| return DalError.new("not offered here: #{id}") unless open.includes?(id) }
-  repo.objects.pack(repo.missing(want, have, tip)!)
+  ids = repo.missing(want, have, tip)!
+  repo.objects.pack(ids, tip ? repo.missing(want, have)! : [] of String)
 end
 
 # One id per line. Only file contents are given, which is all a partial clone lacks.

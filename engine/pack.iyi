@@ -412,7 +412,6 @@ pub class Pack
   # Opened blocks by where they start.
   @blocks = {} of Int64 => String
   @held = 0
-  @counts : Hash(Int64, Int32)? = nil
 
   def initialize(@path : String, @index : String, @count : Int32)
     @size = File.size(@path).to_i64
@@ -484,18 +483,20 @@ pub class Pack
     found
   end
 
-  # How many objects share a section.
-  def neighbours(section : Int64) : Int32
-    counts = @counts
-    unless counts
-      counts = {} of Int64 => Int32
-      @count.times do |i|
-        key = section_of(place_at(i))
-        counts[key] = (counts[key]? || 0) + 1
+  # The raw ids in each block, by where the block starts.
+  def blocks : Hash(Int64, Array(String))
+    found = {} of Int64 => Array(String)
+    @count.times do |i|
+      place = place_at(i)
+      next if place & 16777215_i64 == 0
+      list = found[section_of(place)]?
+      unless list
+        list = [] of String
+        found[section_of(place)] = list
       end
-      @counts = counts
+      list << @index[IDS + i * 32, 32]
     end
-    counts[section]? || 0
+    found
   end
 
   # A whole section as it is in the file.
@@ -505,11 +506,6 @@ pub class Pack
     reader = Reader.new(@data.read(at, left < 24 ? left : 24_i64)!)
     head = read_head(reader)!
     @data.read(at, reader.at + head.count)
-  end
-
-  def block?(at : Int64) : Bool
-    first = @data.read(at, 1_i64)
-    first.is_a?(String) && first.byte_at(0).to_i32 == BLOCK
   end
 
   private def block(at : Int64) : String | DalError

@@ -90,6 +90,7 @@ pub class IgnoreRules
   end
 
   def ignored?(path : String, folder : Bool) : Bool
+    return false if @rules.empty?
     name = path[(path.rindex("/") || -1) + 1, path.bytesize]
     @rules.reverse_each do |rule|
       next if rule.folder_only && !folder

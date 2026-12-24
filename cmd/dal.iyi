@@ -7,7 +7,7 @@ import std/env::{ENV}
 import std/process::{Process, ProcessResult}
 import std/term::{Term}
 import std/time::{Time, Location}
-import engine/diff::{FileDiff, compare_files, diff_file}
+import engine/diff::{FileDiff, compare_files, diff_files}
 import engine/errors::{DalError}
 import engine/objects::{Person, safe_path?}
 import engine/refs::{RefChange, valid_ref?}
@@ -155,6 +155,7 @@ def edit(repo : Repository, text : String) : String
 end
 
 def show_diff(diff : FileDiff) : Nil
+  return print(diff.to_text) unless COLOR
   diff.to_text.split('\n').each do |line|
     if line.starts_with?("diff ")
       puts paint(line, "1")
@@ -227,17 +228,13 @@ def diff(repo : Repository, tree : Worktree, args : Arguments) : Nil
   if args.words.size == 2
     sides = must(repo.split(must(repo.resolve(args.words[0])), must(repo.resolve(args.words[1]))))
     changes = compare_files(sides[0], sides[1]).select { |change| wanted.call(change.path) }
-    ids = [] of String
-    changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
-    must(repo.objects.need(ids))
-    changes.each { |change| show_diff(must(diff_file(repo, change))) }
+    must(diff_files(repo, changes)).each { |diff| show_diff(diff) }
     return
   end
   fail("give at most two revisions") if args.words.size > 2
   from = args.words.empty? ? must(repo.refs.table).commit : must(repo.resolve(args.words[0]))
   changes = must(tree.changes_from(from)).select { |change| wanted.call(change.path) }
-  must(repo.objects.need(changes.compact_map(&.old).map(&.id)))
-  changes.each { |change| show_diff(must(tree.diff(change))) }
+  must(tree.diff(changes)).each { |diff| show_diff(diff) }
 end
 
 def show(repo : Repository, name : String) : Nil
@@ -245,11 +242,7 @@ def show(repo : Repository, name : String) : Nil
   commit = must(repo.objects.commit(id))
   show_commit(LogEntry.new(id, commit), label(repo), true)
   sides = must(repo.split(commit.parents.first?, id))
-  changes = compare_files(sides[0], sides[1])
-  ids = [] of String
-  changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
-  must(repo.objects.need(ids))
-  changes.each { |change| show_diff(must(diff_file(repo, change))) }
+  must(diff_files(repo, compare_files(sides[0], sides[1]))).each { |diff| show_diff(diff) }
 end
 
 def named(repo : Repository, kind : String, args : Arguments) : Nil

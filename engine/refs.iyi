@@ -4,6 +4,7 @@ import std/text
 import std/file::{File}
 import std/time::{Time}
 import engine/bytes::{id?}
+import engine/disk::{replace_file}
 import engine/errors::{DalError}
 
 BANNED = "~^:?*[\\,<>\"'&#%"
@@ -126,9 +127,8 @@ pub class RefStore
     now = head || before.head
     return DalError.new("invalid head: #{now}") unless id?(now) || (valid_ref?(now) && now.starts_with?("heads/"))
     after = RefTable.new(now, all)
-    File.write(@path + "/refs.new", after.encode)
     record(who, what, {before.head, now}, changes)
-    File.rename(@path + "/refs.new", @path + "/refs")
+    replace_file(@path + "/refs", after.encode)
     after
   end
 

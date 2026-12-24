@@ -183,9 +183,10 @@ pub class ObjectStore
   end
 
   # One pack of the given objects, each named once, to store or to send.
-  def pack(ids : Array(String)) : String | DalError
+  # A block that is mostly wanted may bring along objects from also, since copying it is cheaper.
+  def pack(ids : Array(String), also : Array(String) = [] of String) : String | DalError
     sections = [] of String
-    rest = copy_blocks(ids, sections)!
+    rest = copy_blocks(ids, also, sections)!
     from = 0
     while from < rest.size
       groups = [] of List(Loose)
@@ -207,30 +208,24 @@ pub class ObjectStore
     pack_of(sections)
   end
 
-  # Takes over the blocks that hold nothing but wanted objects as they are, and answers the ids
-  # that still have to be packed.
-  private def copy_blocks(ids : Array(String), sections : Array(String)) : Array(String) | DalError
+  # Takes over blocks as they are, and answers the ids that still have to be packed. Never copies
+  # an object that was not asked for in one way or the other.
+  private def copy_blocks(ids : Array(String), also : Array(String), sections : Array(String)) : Array(String) | DalError
+    wanted = Set(String).new
+    ids.each { |id| wanted.add(from_hex(id)) }
+    allowed = Set(String).new
+    also.each { |id| allowed.add(from_hex(id)) }
     done = Set(String).new
     packs.each do |pack|
-      blocks = {} of Int64 => Array(String)
-      ids.each do |id|
-        place = done.includes?(id) ? nil : pack.find(from_hex(id))
-        next unless place
-        at = section_of(place)
-        list = blocks[at]?
-        unless list
-          list = [] of String
-          blocks[at] = list
-        end
-        list << id
-      end
-      blocks.each do |at, list|
-        next unless pack.block?(at) && pack.neighbours(at) == list.size
+      pack.blocks.each do |at, members|
+        count = members.count { |raw| wanted.includes?(raw) }
+        next if count * 2 < members.size
+        next unless members.all? { |raw| !done.includes?(raw) && (wanted.includes?(raw) || allowed.includes?(raw)) }
         sections << pack.section(at)!
-        list.each { |id| done.add(id) }
+        members.each { |raw| done.add(raw) }
       end
     end
-    ids.reject { |id| done.includes?(id) }
+    ids.reject { |id| done.includes?(from_hex(id)) }
   end
 
   # Checks an incoming pack, keeps it and answers the ids it brought.

@@ -1,5 +1,6 @@
 module engine/diff
 
+import std/parallel
 import std/text
 import engine/bytes::{binary?}
 import engine/errors::{DalError}
@@ -286,6 +287,42 @@ end
 pub def diff_texts(change : FileChange, old : String, new : String, context : Int32 = 3) : FileDiff
   return FileDiff.new(change, old != new, [] of Hunk) if binary?(old) || binary?(new)
   FileDiff.new(change, false, old == new ? [] of Hunk : hunks(old, new, context))
+end
+
+struct Texts
+  getter change : FileChange
+  getter old : String
+  getter new : String
+
+  def initialize(@change : FileChange, @old : String, @new : String)
+  end
+end
+
+# Compares many files on every core. The block gives the old and the new text of each.
+pub def diff_all(changes : Array(FileChange), context : Int32 = 3, & : FileChange -> {String, String} | DalError) : Array(FileDiff) | DalError
+  texts = [] of Texts
+  changes.each do |change|
+    pair = yield change
+    return pair if pair.is_a?(DalError)
+    texts << Texts.new(change, pair[0], pair[1])
+  end
+  texts.map_parallel { |one| diff_texts(one.change, one.old, one.new, context) }
+end
+
+# Compares stored files. A partial clone gets what it lacks in one round trip.
+pub def diff_files(repo : Repository, changes : Array(FileChange), context : Int32 = 3) : Array(FileDiff) | DalError
+  ids = [] of String
+  changes.each { |change| [change.old, change.new].each { |entry| ids << entry.id if entry } }
+  repo.objects.need(ids)!
+  diff_all(changes, context) do |change|
+    old = change.old
+    new = change.new
+    before = old ? repo.objects.file(old.id) : ""
+    next before if before.is_a?(DalError)
+    after = new ? repo.objects.file(new.id) : ""
+    next after if after.is_a?(DalError)
+    {before, after}
+  end
 end
 
 pub def diff_file(repo : Repository, change : FileChange, context : Int32 = 3) : FileDiff | DalError

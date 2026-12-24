@@ -4,6 +4,7 @@ module engine/disk
 import std/file::{File}
 import std/dir::{Dir}
 import std/random::{Random}
+import std/time::{Time}
 import engine/errors::{DalError}
 
 lib Disk
@@ -13,6 +14,11 @@ lib Disk
     fun sync = fsync(fd : Int32) : Int32
     fun mmap(at : Void*, size : UInt64, access : Int32, flags : Int32, fd : Int32, offset : Int64) : Void*
     fun munmap(at : Void*, size : UInt64) : Int32
+    {% if flag?(:linux) %}
+      fun open(path : UInt8*, flags : Int32) : Int32
+      fun close(fd : Int32) : Int32
+      fun statx(folder : Int32, name : UInt8*, flags : Int32, mask : UInt32, buffer : UInt8*) : Int32
+    {% end %}
   {% end %}
 end
 
@@ -43,6 +49,75 @@ pub def append_file(path : String, data : String) : Nil
     file.flush
     barrier(file)
   end
+end
+
+# What a name on disk is. The type is 0 for a folder, 1 for a file, 2 for an executable one, 3 for
+# a link and -1 for anything that cannot be stored.
+pub struct Look
+  getter type : Int32
+  getter size : Int64
+  # Last change in nanoseconds since 1970, in whole seconds where the system gives no more.
+  getter time : Int64
+
+  def initialize(@type : Int32, @size : Int64, @time : Int64)
+  end
+end
+
+# Files changed at or after this moment may change again without getting a new time.
+pub def unsettled_since : Int64
+  now = Time.utc
+  {% if flag?(:linux) %}
+    # the clock behind file times moves a few milliseconds at a time
+    now.to_unix * 1000000000_i64 + now.nanosecond - 20000000_i64
+  {% else %}
+    now.to_unix * 1000000000_i64
+  {% end %}
+end
+
+# Looks at the names in one folder without following links.
+pub class Eye
+  @folder = -100
+  @buffer = Pointer(UInt8).malloc(256_u64)
+
+  def initialize(@path : String)
+    {% if flag?(:linux) %}
+      # -100 stands for the working directory, which is right for an absolute name
+      @folder = Disk.open(@path.to_unsafe, 0) unless @path.empty?
+    {% end %}
+  end
+
+  def look(name : String) : Look?
+    {% if flag?(:linux) %}
+      # 256 is do not follow links, 0x243 asks for type, mode, size and time
+      return nil if name.includes?("\0") || Disk.statx(@folder, name.to_unsafe, 256, 579_u32, @buffer) != 0
+      mode = (@buffer + 28).as(Pointer(UInt16)).value.to_i32
+      size = (@buffer + 40).as(Pointer(UInt64)).value.to_i64
+      time = (@buffer + 112).as(Pointer(Int64)).value * 1000000000_i64 + (@buffer + 120).as(Pointer(UInt32)).value
+      type = case mode & 61440
+             when 16384 then 0
+             when 32768 then mode & 64 == 0 ? 1 : 2
+             when 40960 then 3
+             else            -1
+             end
+      Look.new(type, size, time)
+    {% else %}
+      info = File.info?(@path.empty? ? name : "#{@path}/#{name}", follow_symlinks: false)
+      return nil unless info
+      type = info.directory? ? 0 : (info.symlink? ? 3 : (info.file? ? (info.permissions.owner_execute? ? 2 : 1) : -1))
+      Look.new(type, info.size, info.modification_time * 1000000000_i64)
+    {% end %}
+  end
+
+  def close : Nil
+    {% if flag?(:linux) %}
+      Disk.close(@folder) if @folder >= 0
+      @folder = -100
+    {% end %}
+  end
+end
+
+pub def look(path : String) : Look?
+  Eye.new("").look(path)
 end
 
 # A file mapped into memory, for one that never changes or only grows. Reading an object is a

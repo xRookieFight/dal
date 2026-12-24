@@ -36,7 +36,9 @@ The change id is random. Amending a commit gives it a new id and keeps its chang
 
 ## Stored form
 
-A stored object starts with a tag byte. The low four bits hold the kind. Bit 16 marks Zstandard compression and bit 32 marks a delta. Then follow the size of the uncompressed body as a varint, the stored size as a varint, the base id if the object is a delta, and the stored bytes. A single object file contains one stored object and never a delta.
+A stored object starts with a tag byte. The low four bits hold the kind. Bit 16 marks Zstandard compression, bit 64 marks a squeezed body, never both, and bit 32 marks a delta. Then follow the size of the uncompressed body as a varint, the stored size as a varint, the base id if the object is a delta, and the stored bytes. A single object file contains one stored object and never a delta.
+
+A squeezed body is a list of steps. Each step starts with a byte whose high four bits count literal bytes and whose low four bits hold the copy length minus 4. A count of 15 goes on in the next bytes, which are added up until one of them is below 255. The literal bytes follow the first count, then comes the copy as a 16 bit little endian distance back into the output and the rest of its length. The last step ends after its literal bytes. New objects are squeezed because that costs little time, and dal gc picks the smaller of the two compressions.
 
 A delta starts with the base size and the result size as varints. Each instruction is a varint whose lowest bit selects copy and whose other bits hold a length above zero. A copy is followed by a varint offset into the base. Anything else is followed by that many literal bytes.
 
@@ -48,4 +50,4 @@ An index is the eight bytes DALINDX1, 256 running counts by first id byte as 32 
 
 ## Refs
 
-The refs file starts with a head line, followed by one line per ref with the id, a space and the name. The head is a ref name, or an id when no branch is checked out. Names start with heads/, tags/ or remotes/. The file is replaced as a whole, so several refs can change in one step.
+The refs file starts with a head line, followed by one line per ref with the id, a space and the name. The head is a ref name, or an id when no branch is checked out. Names start with heads/, tags/, remotes/, saves/ for work that dal undo can bring back, or reviews/ for the versions of a review on a server. The file is replaced as a whole, so several refs can change in one step.

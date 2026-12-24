@@ -1,0 +1,43 @@
+module tests/squeeze_test
+
+import std/random::{Random}
+import engine/errors::{DalError}
+import engine/squeeze::{expand_squeezed, squeeze}
+
+seed = 12345_u32
+roll = ->(below : Int32) {
+  seed = seed &* 1664525_u32 &+ 1013904223_u32
+  (seed.unsafe_shr(8) % below.to_u32).to_i32
+}
+
+samples = ["a" * 32, "a" * 100000, "ab" * 9, "abc" * 700, "x" * 40 + "y" * 300 + "x" * 40, Random::Secure.hex(40000), "0123456789" * 20000]
+400.times do |i|
+  letters = 1 + roll.call(i % 3 == 0 ? 255 : 6)
+  samples << String.build do |io|
+    roll.call(i % 50 == 0 ? 90000 : 3000).times { io.write_byte(roll.call(letters).to_u8) }
+  end
+end
+squeezed = 0
+samples.each_with_index do |data, i|
+  small = squeeze(data)
+  next if small.empty?
+  squeezed += 1
+  raise "sample #{i}" unless small.bytesize < data.bytesize && expand_squeezed(small, data.bytesize).or_panic == data
+  raise "size #{i}" unless expand_squeezed(small, data.bytesize - 1).is_a?(DalError) && expand_squeezed(small, data.bytesize + 1).is_a?(DalError)
+end
+raise "only #{squeezed} were squeezed" unless squeezed > 200
+raise "long run" unless squeeze("a" * 100000).bytesize < 500
+raise "short" unless squeeze("aaaa").empty?
+
+text = "some words and some words again, " * 20
+small = squeeze(text)
+small.bytesize.times { |i| raise "cut #{i}" unless expand_squeezed(small[0, i], text.bytesize).is_a?(DalError) }
+
+# damaged input may give wrong bytes, the id catches that, but never a wrong length or a crash
+5000.times do
+  at = roll.call(small.bytesize)
+  other = small[0, at] + String.build { |io| io.write_byte(roll.call(256).to_u8) } + small[at + 1, small.bytesize - at - 1]
+  back = expand_squeezed(other, text.bytesize)
+  raise "length" if back.is_a?(String) && back.bytesize != text.bytesize
+end
+raise "claim" unless expand_squeezed("\u0010a", 500000000).is_a?(DalError)

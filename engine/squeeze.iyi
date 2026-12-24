@@ -1,0 +1,139 @@
+# The fast compression a commit uses. Runs of plain bytes and copies of earlier ones, whole bytes only.
+@[Unsafe("reads and writes through raw pointers for speed, every length and distance is checked against the buffers first")]
+module engine/squeeze
+
+import engine/errors::{DalError}
+
+SHORTEST =     4
+FARTHEST = 65535
+
+def word(at : Pointer(UInt8)) : UInt32
+  at.as(Pointer(UInt32)).value
+end
+
+def put_length(to : Pointer(UInt8), at : Int32, length : Int32) : Int32
+  rest = length - 15
+  while rest >= 255
+    to[at] = 255_u8
+    at += 1
+    rest -= 255
+  end
+  to[at] = rest.to_u8
+  at + 1
+end
+
+def put_plain(to : Pointer(UInt8), at : Int32, source : Pointer(UInt8), count : Int32, copied : Int32) : Int32
+  low = copied < 15 ? copied : 15
+  to[at] = (((count < 15 ? count : 15) << 4) | low).to_u8
+  at += 1
+  at = put_length(to, at, count) if count >= 15
+  (to + at).copy_from(source, count)
+  at + count
+end
+
+# Answers an empty string when the result would not be smaller.
+pub def squeeze(data : String) : String
+  size = data.bytesize
+  return "" if size < 32
+  source = data.to_unsafe
+  room = size + size // 255 + 32
+  to = Pointer(UInt8).malloc(room.to_u64)
+  bits = size < 16384 ? 12 : 14
+  # positions are kept plus one, so fresh memory means nothing was seen
+  seen = Pointer(Int32).malloc(1_u64 << bits)
+  at = 0
+  written = 0
+  plain = 0
+  stop = size - 8
+  misses = 0
+  while at < stop
+    value = word(source + at)
+    slot = (value &* 2654435761_u32).unsafe_shr(32 - bits).to_i32
+    from = seen[slot] - 1
+    seen[slot] = at + 1
+    if from < 0 || at - from > FARTHEST || word(source + from) != value
+      misses += 1
+      at += 1 + (misses >> 6)
+      next
+    end
+    misses = 0
+    while at > plain && from > 0 && source[at - 1] == source[from - 1]
+      at -= 1
+      from -= 1
+    end
+    length = SHORTEST
+    while at + length < size && source[at + length] == source[from + length]
+      length += 1
+    end
+    written = put_plain(to, written, source + plain, at - plain, length - SHORTEST)
+    distance = at - from
+    to[written] = (distance & 255).to_u8
+    to[written + 1] = (distance >> 8).to_u8
+    written += 2
+    written = put_length(to, written, length - SHORTEST) if length - SHORTEST >= 15
+    at += length
+    plain = at
+  end
+  written = put_plain(to, written, source + plain, size - plain, 0)
+  return "" if written >= size
+  String.new(written) { |target| target.copy_from(to, written) }
+end
+
+# size comes from the object header and nothing past it is ever written.
+pub def expand_squeezed(data : String, size : Int32) : String | DalError
+  # one byte can stand for 255 at most, so a bigger claim is a lie and not worth the memory
+  return DalError.new("corrupt object") if size.to_i64 > data.bytesize.to_i64 * 256
+  source = data.to_unsafe
+  stop = data.bytesize
+  to = Pointer(UInt8).malloc(size.to_u64 + 1_u64)
+  at = 0
+  written = 0
+  loop do
+    return DalError.new("corrupt object") if at >= stop
+    tag = source[at].to_i32
+    at += 1
+    count = tag >> 4
+    if count == 15
+      loop do
+        return DalError.new("corrupt object") if at >= stop || count > size
+        more = source[at].to_i32
+        at += 1
+        count += more
+        break if more < 255
+      end
+    end
+    return DalError.new("corrupt object") if count > stop - at || count > size - written
+    (to + written).copy_from(source + at, count)
+    at += count
+    written += count
+    break if at == stop
+    return DalError.new("corrupt object") if stop - at < 2
+    distance = source[at].to_i32 | (source[at + 1].to_i32 << 8)
+    at += 2
+    length = tag & 15
+    if length == 15
+      loop do
+        return DalError.new("corrupt object") if at >= stop || length > size
+        more = source[at].to_i32
+        at += 1
+        length += more
+        break if more < 255
+      end
+    end
+    length += SHORTEST
+    return DalError.new("corrupt object") if distance == 0 || distance > written || length > size - written
+    if distance >= length
+      (to + written).copy_from(to + (written - distance), length)
+    else
+      # the copy may read bytes it has just written
+      i = 0
+      while i < length
+        to[written + i] = to[written - distance + i]
+        i += 1
+      end
+    end
+    written += length
+  end
+  return DalError.new("object has the wrong size") unless written == size
+  String.new(size) { |target| target.copy_from(to, size) }
+end

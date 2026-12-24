@@ -8,12 +8,14 @@ import engine/bytes::{Reader, fixed, from_hex, read_fixed, to_hex, varint, write
 import engine/delta::{DeltaIndex, apply_delta}
 import engine/errors::{DalError}
 import engine/objects::{RawObject, object_id}
+import engine/squeeze::{expand_squeezed, squeeze}
 
 # Largest object the engine will unpack, 512 MiB.
 pub MAX_OBJECT = 536870912_i64
 
 COMPRESSED = 16
 DELTA      = 32
+SQUEEZED   = 64
 MAGIC      = "DALPACK1"
 INDEX      = "DALINDX1"
 IDS        = 8 + 256 * 4
@@ -35,12 +37,20 @@ pub struct Stored
   end
 end
 
-pub def store_form(kind : Int32, body : String, base : String = "") : String
-  packed = body.bytesize < 48 ? body : Zstd.compress(body)
-  small = packed.bytesize < body.bytesize
-  packed = body unless small
+# With tight the body goes through zstd, which is slow to start and pays off when packing for good.
+pub def store_form(kind : Int32, body : String, base : String = "", tight : Bool = false) : String
+  packed = squeeze(body)
+  how = packed.empty? ? 0 : SQUEEZED
+  packed = body if how == 0
+  if tight && body.bytesize >= 48
+    tried = Zstd.compress(body)
+    if tried.bytesize < packed.bytesize
+      packed = tried
+      how = COMPRESSED
+    end
+  end
   String.build(packed.bytesize + 48) do |io|
-    io.write_byte((kind | (small ? COMPRESSED : 0) | (base.empty? ? 0 : DELTA)).to_u8)
+    io.write_byte((kind | how | (base.empty? ? 0 : DELTA)).to_u8)
     write_varint(io, body.bytesize.to_i64)
     write_varint(io, packed.bytesize.to_i64)
     io << from_hex(base) << packed
@@ -73,13 +83,14 @@ end
 pub def read_stored(reader : Reader) : Stored | DalError
   tag = reader.byte!
   kind = tag & 15
-  return DalError.new("unknown object kind") if kind < 1 || kind > 3 || tag > 63
+  return DalError.new("unknown object kind") if kind < 1 || kind > 3 || tag > 127 || tag & 80 == 80
   size = reader.varint!
   count = reader.varint!
   return DalError.new("object is larger than the limit") if size > MAX_OBJECT
   base = tag & DELTA == 0 ? "" : reader.id!
   body = reader.bytes(count)!
   body = expand(body, size)! unless tag & COMPRESSED == 0
+  body = expand_squeezed(body, size.to_i32)! unless tag & SQUEEZED == 0
   return DalError.new("object has the wrong size") unless body.bytesize.to_i64 == size
   Stored.new(kind, !base.empty?, base, body)
 end
@@ -142,10 +153,10 @@ pub class PackBuilder
     end
     depth = 0
     if best && base
-      @io << store_form(object.kind, best, base.id)
+      @io << store_form(object.kind, best, base.id, tight: true)
       depth = base.depth + 1
     else
-      @io << store_form(object.kind, object.data)
+      @io << store_form(object.kind, object.data, tight: true)
     end
     return unless small
     @window << Candidate.new(id, object.kind, object.data, depth)

@@ -215,6 +215,42 @@ pub class Repository
     files(@objects.commit(commit)!.folder)
   end
 
+  # The files of two commits without the folders they have in common, which are not even read.
+  def split(old : String?, new : String?) : {Hash(String, Entry), Hash(String, Entry)} | DalError
+    ours = {} of String => Entry
+    theirs = {} of String => Entry
+    a = old ? @objects.commit(old)!.folder : nil
+    b = new ? @objects.commit(new)!.folder : nil
+    part("", a, b, ours, theirs)! unless a == b
+    {ours, theirs}
+  end
+
+  private def part(path : String, a : String?, b : String?, ours : Hash(String, Entry), theirs : Hash(String, Entry)) : Nil | DalError
+    old = a ? @objects.folder(a)! : [] of Entry
+    new = b ? @objects.folder(b)! : [] of Entry
+    names = {} of String => Entry
+    old.each { |entry| names[entry.name] = entry }
+    new.each do |entry|
+      before = names[entry.name]?
+      next names.delete(entry.name) if entry.same?(before)
+      if entry.folder?
+        beside = before && before.folder? ? before.id : nil
+        names.delete(entry.name) if beside
+        part(path + entry.name + "/", beside, entry.id, ours, theirs)!
+      else
+        theirs[path + entry.name] = entry
+      end
+    end
+    names.each_value do |entry|
+      if entry.folder?
+        part(path + entry.name + "/", entry.id, nil, ours, theirs)!
+      else
+        ours[path + entry.name] = entry
+      end
+    end
+    nil
+  end
+
   # Writes the folders for a set of files and answers the root.
   def write_folder(files : Hash(String, Entry)) : String
     direct = [] of Entry

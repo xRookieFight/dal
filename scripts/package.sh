@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src=${1:?Specify the artifact directory}
+mkdir -p dist
+for pair in ubuntu-24.04:linux-amd64 linux-arm64:linux-arm64 macos-15:darwin-arm64; do
+  os=${pair%:*}
+  name=dal-${pair#*:}
+  install -m755 "$src/binary-$os/dal" "dist/$name"
+done
+(cd dist && sha256sum dal-* > SHA256SUMS && sha256sum -c SHA256SUMS)

@@ -60,7 +60,31 @@ USAGE = <<-TEXT
   TEXT
 
 # Colors only when someone is looking.
-COLOR = Term.tty?(1) && ENV["NO_COLOR"]?.nil?
+SEEN  = Term.tty?(1)
+COLOR = SEEN && ENV["NO_COLOR"]?.nil?
+
+# Commits, file names and servers can carry sequences that steer a terminal, so those are spelled
+# out there. A pipe gets the text as it is.
+def plain(text : String, seen : Bool = SEEN) : String
+  return text unless seen
+  String.build(text.bytesize) do |io|
+    i = 0
+    while i < text.bytesize
+      b = text.byte_at(i)
+      if (b < 32_u8 && b != 9_u8 && b != 10_u8) || b == 127_u8
+        io << "^"
+        io.write_byte(b ^ 64_u8)
+      elsif b == 194_u8 && i + 1 < text.bytesize && text.byte_at(i + 1) < 160_u8
+        # the same controls again, in two bytes
+        io << "?"
+        i += 1
+      else
+        io.write_byte(b)
+      end
+      i += 1
+    end
+  end
+end
 
 def paint(text : String, code : String) : String
   COLOR ? "\e[#{code}m#{text}\e[0m" : text
@@ -106,7 +130,7 @@ class Arguments
 end
 
 def fail(text : String) : NoReturn
-  STDERR.puts "dal: " + text
+  STDERR.puts "dal: " + plain(text, true)
   exit(1)
 end
 
@@ -155,8 +179,9 @@ def edit(repo : Repository, text : String) : String
 end
 
 def show_diff(diff : FileDiff) : Nil
-  return print(diff.to_text) unless COLOR
-  diff.to_text.split('\n').each do |line|
+  text = plain(diff.to_text)
+  return print(text) unless COLOR
+  text.split('\n').each do |line|
     if line.starts_with?("diff ")
       puts paint(line, "1")
     elsif line.starts_with?("@@")
@@ -175,11 +200,11 @@ def show_commit(entry : LogEntry, names : Hash(String, Array(String)), full : Bo
   commit = entry.commit
   labels = names[entry.id]?
   puts paint(entry.id[0, 10], "33") + "  " + paint("change #{commit.change[0, 8]}", "35") + (labels ? "  " + paint(labels.join(", "), "32") : "")
-  puts "#{commit.author.label}, #{date(commit.author)}"
-  puts "    " + commit.title
+  puts "#{plain(commit.author.label)}, #{date(commit.author)}"
+  puts "    " + plain(commit.title)
   if full && !commit.body.empty?
     puts ""
-    commit.body.split('\n').each { |line| puts "    " + line }
+    plain(commit.body).split('\n').each { |line| puts "    " + line }
   end
   puts ""
 end
@@ -200,13 +225,13 @@ def status(repo : Repository, tree : Worktree) : Nil
   if merge = tree.pending
     left = tree.unresolved
     puts "Merging #{merge.theirs[0, 10]}, " + (left.empty? ? "ready to commit" : "resolve these files and commit:")
-    left.each { |path| puts "  " + paint(path, "31") }
+    left.each { |path| puts "  " + paint(plain(path), "31") }
   end
   changes = must(tree.status)
   puts "Nothing has changed" if changes.empty?
   changes.each do |change|
     color = change.status == "deleted" ? "31" : (change.status == "added" ? "32" : "33")
-    puts "  " + paint(change.status.ljust(9), color) + (change.from == change.path ? "" : change.from + " to ") + change.path
+    puts "  " + paint(change.status.ljust(9), color) + plain((change.from == change.path ? "" : change.from + " to ") + change.path)
   end
 end
 
@@ -257,7 +282,7 @@ def named(repo : Repository, kind : String, args : Arguments) : Nil
     puts "Deleted #{args.words[0]}, it was #{old[0, 10]}"
   elsif args.words.empty?
     table.under(kind + "/").each do |row|
-      puts "#{row[0] == table.head ? "* " : "  "}#{row[0].partition("/")[2].ljust(24)} #{paint(row[1][0, 10], "33")}  #{must(repo.objects.commit(row[1])).title}"
+      puts "#{row[0] == table.head ? "* " : "  "}#{row[0].partition("/")[2].ljust(24)} #{paint(row[1][0, 10], "33")}  #{plain(must(repo.objects.commit(row[1])).title)}"
     end
   else
     name = "#{kind}/#{args.words[0]}"
@@ -299,7 +324,7 @@ def merge(tree : Worktree, id : String, name : String) : Nil
     return
   end
   puts "These files have conflicts:"
-  tree.pending.as(Engine::Worktree::PendingMerge).conflicts.each { |path| puts "  " + paint(path, "31") }
+  tree.pending.as(Engine::Worktree::PendingMerge).conflicts.each { |path| puts "  " + paint(plain(path), "31") }
   puts "Resolve them and run dal commit, or go back with dal merge --abort"
   exit(1)
 end
@@ -330,7 +355,7 @@ def review(repo : Repository, args : Arguments) : Nil
   tip = must(repo.resolve("@"))
   fail("there is nothing to review above #{target}") if must(repo.log([tip], [base], 1)).empty?
   change = [RefChange.new("heads/" + target, base, tip)]
-  puts must(remote.review(must(push_request(repo, change, {} of String => String, theirs.all.values)))).strip
+  puts plain(must(remote.review(must(push_request(repo, change, {} of String => String, theirs.all.values)))).strip)
 end
 
 def login(url : String) : Nil
@@ -400,16 +425,18 @@ def run(command : String, rest : Array(String)) : Nil
     if url = args.words[1]?
       url = absolute(url) unless url.includes?("://")
       must(repo.config.set("remote.#{first}", url))
+    elsif first
+      puts repo.config["remote.#{first}"]? || fail("no remote called #{first}")
     else
       repo.config.to_a.each { |pair| puts "#{pair[0].partition(".")[2]}  #{pair[1]}" if pair[0].starts_with?("remote.") }
     end
-  when "fetch"  then must(fetch(repo, first || "origin")).each { |line| puts line }
+  when "fetch"  then must(fetch(repo, first || "origin")).each { |line| puts plain(line) }
   when "push"   then send(repo, args)
   when "review" then review(repo, args)
   when "check"  then puts "#{must(repo.check)} objects are fine"
   when "gc"     then puts "Packed #{must(repo.gc)} objects"
   when "operations"
-    repo.refs.operations.each { |operation| puts "#{Time.unix(operation.time).to_local.to_s("%Y-%m-%d %H:%M")}  #{operation.what}" }
+    repo.refs.operations.each { |operation| puts "#{Time.unix(operation.time).to_local.to_s("%Y-%m-%d %H:%M")}  #{plain(operation.what)}" }
   else
     tree = must(Worktree.of(repo))
     case command
@@ -424,7 +451,8 @@ def run(command : String, rest : Array(String)) : Nil
     when "restore"
       paths = scopes(tree, args.words + args.paths)
       fail("give the paths to restore, a dot for everything") if paths.empty?
-      puts "Restored #{must(tree.restore(must(repo.resolve(args["--from"]? || "@")), paths))} files"
+      count = must(tree.restore(must(repo.resolve(args["--from"]? || "@")), paths))
+      puts "Restored #{count} #{count == 1 ? "file" : "files"}"
     when "merge"
       if args.flag?("--abort")
         must(tree.abort)
@@ -435,7 +463,7 @@ def run(command : String, rest : Array(String)) : Nil
       end
     when "pull"
       remote = first || "origin"
-      must(fetch(repo, remote)).each { |line| puts line }
+      must(fetch(repo, remote)).each { |line| puts plain(line) }
       branch = must(repo.refs.table).branch || fail("no branch is checked out")
       name = "#{remote}/#{branch}"
       merge(tree, must(repo.resolve(name)), name)

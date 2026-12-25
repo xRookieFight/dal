@@ -1,0 +1,5 @@
+<% content_for "title" do %><%= t("explore.title") %><% end %>
+<h1><%= query.empty? ? t("explore.title") : t("explore.results", query: query) %></h1>
+<% unless people.empty? %><ul class="people"><% people.each do |person| %><li><a href="/<%= person.username %>"><img class="avatar" src="/avatars/<%= person.username %>" alt="" width="32" height="32"><%= person.username %></a></li><% end %></ul><% end %>
+<% if projects.empty? %><p class="empty"><%= t(query.empty? ? "explore.none" : "explore.not_found") %></p><% end %>
+<ul class="repos"><% projects.each do |item| %><%= render "_project.eiy" %><% end %></ul>

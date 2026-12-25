@@ -1,5 +1,7 @@
-import dal/engine/wire::{answer_refs, answer_fetch, answer_objects, answer_push, admit, PushRequest}
+import dal/engine/refs::{RefTable}
+import dal/engine/wire::{answer_refs, answer_fetch, answer_objects, answer_push, PushRequest}
 
+# What the dal client talks to. It answers in English whatever the browser asks for.
 class ProtocolController < ApplicationController
   def refs
     handle
@@ -42,6 +44,7 @@ class ProtocolController < ApplicationController
     write = action == "push" || action == "review"
     return fail_request(401, "sign in first") if write && viewer.empty?
     return fail_request(403, "write access required") if action == "push" && item.level(viewer)! < 2
+    return fail_request(403, "this is a temporary copy, push to it and propose the branch on its page") if action == "review" && item.copy?
     repo = Repository.open(item.path)!
     defer repo.close
     env.response.content_type = "application/x-dal"
@@ -60,7 +63,10 @@ class ProtocolController < ApplicationController
     table = repo.refs.table!
     if action == "review"
       env.response.content_type = "text/plain; charset=utf-8"
-      return submit(repo, item, viewer, request)
+      return DalError.new("send one branch") unless request.changes.size == 1
+      update = request.changes.first
+      ticket = submit(repo, item, viewer, update.name, update.old, update.new, request.pack, 0_i64)!
+      return (Program.env("APP_URL") || "http://127.0.0.1:3000").chomp('/') + item.url + ticket.link + "\n"
     end
     unless item.unlocked
       request.changes.each do |change|
@@ -70,37 +76,29 @@ class ProtocolController < ApplicationController
         end
       end
     end
+    item.update(expires: Project.next_expiry)! if item.copy?
     result = answer_push(repo, request, viewer)!
+    tell(repo, item, viewer, table, request.changes)! unless item.copy?
     # nothing else here ever turns a long journal into a pack
     repo.tidy!
     result
   end
 
-  def submit(repo : Repository, item : Project, viewer : String, request : PushRequest)
-    return DalError.new("send one branch") unless request.changes.size == 1
-    update = request.changes.first
-    target = update.name
-    base = update.old
-    tip = update.new
-    return DalError.new("target moved, fetch first") unless base && tip && target.starts_with?("heads/") && repo.refs.table![target]? == base
-    admit(repo, request.pack, [tip])!
-    stack = repo.log([tip], [base], 1001)!
-    return DalError.new("send between 1 and 1000 commits") if stack.empty? || stack.size > 1000
-    changes = stack.map { |entry| entry.commit.change }
-    match = nil.as(Ticket?)
-    Ticket.where(project_id: item.id, author: viewer, target: target, state: "open").all!.each do |candidate|
-      if Revision.ticket_id(candidate.id).all!.any? { |rev| rev.changes.split(' ').any? { |id| changes.includes?(id) } }
-        match = candidate
-        break
+  # Notes a push for the feeds, a branch or tag at a time.
+  def tell(repo : Repository, item : Project, viewer : String, before : RefTable, changes : Array(RefChange)) : Nil | DalError | DBError
+    known = before.all.values.uniq
+    changes.first(10).each do |change|
+      tip = change.new || next
+      name = change.name.partition("/")[2]
+      title = repo.objects.commit(tip)!.title
+      target = "/commit?rev=" + tip
+      if change.name.starts_with?("tags/")
+        Event.note(item, viewer, "tag", name, 0_i64, title, target)!
+      else
+        count = repo.log([tip], known, 1000)!.size
+        Event.note(item, viewer, "push", name, count.to_i64, title, target)! if count > 0
       end
     end
-    title = stack.first.commit.title
-    return DalError.new("commit title too long") if title.bytesize > 500
-    ticket = match || Ticket.create(project_id: item.id, number: item.next_number!, author: viewer, title: title, target: target, state: "open")!
-    version = Revision.ticket_id(ticket.id).count! + 1_i64
-    ref = "reviews/#{ticket.number}/#{version}"
-    repo.refs.update([RefChange.new(ref, nil, tip)], viewer, "review #{ticket.number}")!
-    Revision.create(ticket_id: ticket.id, version: version, base: base, tip: tip, changes: changes.join(" "))!
-    (Program.env("APP_URL") || "http://127.0.0.1:3000").chomp('/') + item.url + ticket.link + "\n"
+    nil
   end
 end

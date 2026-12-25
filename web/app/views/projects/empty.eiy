@@ -1,4 +1,6 @@
-<%= render "_header.eiy" %><p><%= @project.description %></p>
-<h2>No commits yet</h2>
-<pre>dal remote origin <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %><%= @project.url %>
+<%= render "_header.eiy" %>
+<% unless @project.description.empty? %><p class="lead"><%= @project.description %></p><% end %>
+<h2><%= t("repo.empty") %></h2>
+<pre class="plain">dal login <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %>
+dal remote origin <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %><%= @project.url %>
 dal push</pre>

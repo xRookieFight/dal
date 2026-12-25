@@ -1,0 +1,13 @@
+<%= render "_header.eiy" %>
+<h2><%= t("copy.propose_title", name: there) %></h2>
+<% if ours.empty? || !targets.commit %><p class="empty"><%= t("copy.empty") %></p><% else %>
+<p class="lead"><%= t("copy.propose_text") %></p>
+<form method="post"><%= raw(csrf_field) %>
+<label><%= t("copy.branch") %><select name="branch"><% ours.each do |pair| %><option><%= pair[0].partition("/")[2] %></option><% end %></select></label>
+<label><%= t("copy.target") %><select name="target"><% targets.under("heads/").each do |pair| %><option <%= raw(pair[0] == targets.head ? "selected" : "") %>><%= pair[0].partition("/")[2] %></option><% end %></select></label>
+<button><%= t("copy.send") %></button></form>
+<% end %>
+<h2><%= t("copy.work") %></h2>
+<pre class="plain">dal clone <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %><%= @project.url %>
+dal commit
+dal push</pre>

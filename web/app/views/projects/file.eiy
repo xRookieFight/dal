@@ -1,5 +1,5 @@
 <%= render "_header.eiy" %>
-<div class="row"><strong><%= path %></strong><a href="<%= @project.url %>/commits?rev=<%= id %>&amp;path=<%= encode(path) %>">File history</a><a href="<%= @project.url %>/raw?rev=<%= id %>&amp;path=<%= encode(path) %>">Download raw</a></div>
+<div class="row"><strong><%= path %></strong><% if spoken = Language.of(path) %><span class="spoken"><svg viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="<%= spoken.color %>"/></svg><%= spoken.name %></span><% end %><a href="<%= @project.url %>/commits?rev=<%= id %>&amp;path=<%= encode(path) %>"><%= t("repo.file_history") %></a><a href="<%= @project.url %>/raw?rev=<%= id %>&amp;path=<%= encode(path) %>"><%= t("repo.raw") %></a></div>
 <% if readable?(data) %>
-<pre><% data.split('\n').each_with_index do |line, i| %><span class="line" id="L<%= i + 1 %>"><a href="#L<%= i + 1 %>"><%= i + 1 %></a><%= line %></span><% end %></pre>
-<% else %><p>Preview unavailable for binary or large files.</p><% end %>
+<pre class="code"><% Painter.lines(path, data).each_with_index do |line, i| %><span class="line" id="L<%= i + 1 %>"><a href="#L<%= i + 1 %>"><%= i + 1 %></a><%= raw(line) %></span><% end %></pre>
+<% else %><p class="empty"><%= t("repo.no_preview") %></p><% end %>

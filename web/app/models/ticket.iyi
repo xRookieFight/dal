@@ -8,6 +8,7 @@
 #   labels      String
 #   target      String
 #   state       String
+#   source      Int64
 class Ticket < ApplicationRecord
   def review? : Bool
     !target.empty?

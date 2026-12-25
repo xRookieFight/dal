@@ -1,11 +1,17 @@
 <% content_for "title" do %><%= @project.owner %> / <%= @project.name %><% end %>
-<h1><a href="/<%= @project.owner %>"><%= @project.owner %></a> / <a href="<%= @project.url %>" <% if env.request.path == @project.url + "" %>aria-current="page"<% end %>><%= @project.name %></a> <small><%= @project.hidden ? "Private" : "Public" %></small></h1>
-<nav class="tabs">
-<a href="<%= @project.url %>" <% if env.request.path == @project.url + "" %>aria-current="page"<% end %>>Files</a>
-<a href="<%= @project.url %>/commits" <% if env.request.path == @project.url + "/commits" %>aria-current="page"<% end %>>Commits</a>
-<a href="<%= @project.url %>/refs" <% if env.request.path == @project.url + "/refs" %>aria-current="page"<% end %>>Branches and tags</a>
-<a href="<%= @project.url %>/compare" <% if env.request.path == @project.url + "/compare" %>aria-current="page"<% end %>>Compare</a>
-<a href="<%= @project.url %>/issues" <% if env.request.path == @project.url + "/issues" %>aria-current="page"<% end %>>Issues</a>
-<a href="<%= @project.url %>/reviews" <% if env.request.path == @project.url + "/reviews" %>aria-current="page"<% end %>>Reviews</a>
-<% if @level == 3 %><a href="<%= @project.url %>/settings" <% if env.request.path == @project.url + "/settings" %>aria-current="page"<% end %>>Settings</a><% end %>
+<% origin = @origin %>
+<div class="title"><h1><a href="/<%= @project.owner %>"><%= @project.owner %></a> / <a href="<%= @project.url %>"><%= @project.name %></a> <small><%= t(origin ? "copy.badge" : (@project.hidden ? "repo.private" : "repo.public")) %></small></h1>
+<% unless origin %><div class="actions">
+<form method="post" action="<%= @project.url %>/copy"><%= raw(csrf_field) %><button class="quiet" title="<%= t("copy.hint", days: Project.copy_days) %>"><%= t("copy.make") %></button></form>
+<div class="clap"><form method="post" action="<%= @project.url %>/clap"><%= raw(csrf_field) %><button class="quiet" <%= raw(@clapped >= Clap.most ? "disabled" : "") %> title="<%= t("clap.hint", most: Clap.most) %>"><%= render "../home/_clap.eiy" %><%= t("clap.verb") %> <b><%= @applause %></b></button></form>
+<% if @clapped > 0 %><form method="post" action="<%= @project.url %>/clap"><%= raw(csrf_field) %><input type="hidden" name="back" value="1"><button class="link"><%= t("clap.back", count: @clapped) %></button></form><% end %></div>
+</div><% end %></div>
+<% if origin %><div class="copied"><p><%= t("copy.of") %> <a href="<%= origin.url %>"><%= origin.owner %>/<%= origin.name %></a>. <%= t("copy.until", left: remaining(@project.expires)) %></p>
+<% if @project.owner == viewer_name %><a class="button" href="<%= @project.url %>/propose"><%= t("copy.propose") %></a>
+<form method="post" action="<%= @project.url %>/discard"><%= raw(csrf_field) %><button class="link"><%= t("copy.discard") %></button></form><% end %></div><% end %>
+<nav class="tabs" aria-label="<%= t("nav.repository") %>">
+<% [{"", "tab.files"}, {"/commits", "tab.commits"}, {"/refs", "tab.refs"}, {"/compare", "tab.compare"}, {"/issues", "tab.issues"}, {"/reviews", "tab.reviews"}, {"/settings", "tab.settings"}].each do |tab| %>
+<% next if (origin && (tab[0] == "/issues" || tab[0] == "/reviews")) || (tab[0] == "/settings" && @level < 3) %>
+<a href="<%= @project.url + tab[0] %>" <%= raw(env.request.path == @project.url + tab[0] || env.request.path.starts_with?(@project.url + tab[0] + "/") && !tab[0].empty? ?"aria-current=\"page\"" : "") %>><%= t(tab[1]) %></a>
+<% end %>
 </nav>

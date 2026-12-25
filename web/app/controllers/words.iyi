@@ -1,0 +1,19 @@
+import std/list::{List}
+import kurt/support/locale::{message?}
+
+# Every language the site speaks: its code and what it calls itself. Each has a file in
+# config/locales, and what one of them lacks is shown in English.
+LANGUAGES = List.new([{"en", "English"}, {"tr", "Türkçe"}])
+
+pub def word(language : String, key : String) : String
+  message?(language + "." + key) || message?("en." + key) || key
+end
+
+# The first language a browser asks for that the site speaks.
+pub def preferred(header : String) : String
+  header.split(',').each do |part|
+    code = part.partition(";")[0].strip.downcase.partition("-")[0]
+    return code if LANGUAGES.any? { |pair| pair[0] == code }
+  end
+  "en"
+end

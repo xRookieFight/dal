@@ -1,0 +1,112 @@
+# Rewrites a PNG or JPEG without the parts that say where, when and with what it was taken. Phones
+# put the place into every photo, and a profile picture is public.
+class Picture
+  LIMIT   = 2097152
+  LARGEST =    4096
+
+  # Nil when the data is no such picture, is damaged or measures too much.
+  def self.clean(data : String) : String?
+    return png(data) if data.starts_with?("\x89PNG\r\n\x1A\n")
+    return jpeg(data) if data.bytesize > 4 && data.byte_at(0) == 255_u8 && data.byte_at(1) == 216_u8
+    nil
+  end
+
+  def self.number(data : String, at : Int32, width : Int32) : Int64
+    value = 0_i64
+    width.times { |i| value = (value << 8) | data.byte_at(at + i).to_i64 }
+    value
+  end
+
+  def self.fits?(width : Int64, height : Int64) : Bool
+    width > 0 && height > 0 && width <= LARGEST && height <= LARGEST
+  end
+
+  def self.png(data : String) : String?
+    kept = ["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "sBIT"]
+    io = String::Builder.new
+    io << data[0, 8]
+    at = 8
+    while at + 12 <= data.bytesize
+      size = number(data, at, 4)
+      return nil if size > data.bytesize - at - 12
+      kind = data[at + 4, 4]
+      return nil if at == 8 && (kind != "IHDR" || size != 13 || !fits?(number(data, 16, 4), number(data, 20, 4)))
+      io << data[at, size.to_i32 + 12] if kept.includes?(kind)
+      return io.to_s if kind == "IEND"
+      at += size.to_i32 + 12
+    end
+    nil
+  end
+
+  def self.jpeg(data : String) : String?
+    body = String::Builder.new
+    turn = 1_i64
+    measured = false
+    at = 2
+    while at + 4 <= data.bytesize
+      return nil unless data.byte_at(at) == 255_u8
+      marker = data.byte_at(at + 1).to_i32
+      if marker == 255
+        at += 1
+        next
+      end
+      size = number(data, at + 2, 2).to_i32
+      return nil if size < 2 || at + 2 + size > data.bytesize
+      if marker == 218
+        return nil unless measured
+        # after the last marker there can be a whole second picture with its own notes
+        stop = finish(data, at) || return nil
+        body << data[at, stop - at]
+        return "\xFF\xD8" + upright(turn) + body.to_s
+      end
+      if marker >= 192 && marker <= 207 && ![196, 200, 204].includes?(marker)
+        return nil if size < 8 || !fits?(number(data, at + 7, 2), number(data, at + 5, 2))
+        measured = true
+      end
+      turn = orientation(data[at + 4, size - 2]) if marker == 225 && turn == 1
+      # of the application parts only the header, the color profile and Adobe's transform matter
+      noise = marker == 254 || (marker >= 224 && marker <= 239 && ![224, 226, 238].includes?(marker))
+      body << data[at, size + 2] unless noise
+      at += size + 2
+    end
+    nil
+  end
+
+  # Just past the end marker of the picture whose first scan starts at the given place.
+  def self.finish(data : String, from : Int32) : Int32?
+    at = from
+    while at + 1 < data.bytesize
+      return at + 2 if data.byte_at(at) == 255_u8 && data.byte_at(at + 1) == 217_u8
+      at += 1
+    end
+    nil
+  end
+
+  # How the camera was held, 1 when it is not said.
+  def self.orientation(part : String) : Int64
+    return 1_i64 unless part.starts_with?("Exif\0\0") && part.bytesize >= 16
+    little = part[6, 2] == "II"
+    read = ->(at : Int32, width : Int32) {
+      value = 0_i64
+      width.times { |i| value |= part.byte_at(at + i).to_i64 << (8 * (little ? i : width - 1 - i)) }
+      value
+    }
+    start = read.call(10, 4) + 6
+    return 1_i64 if start + 2 > part.bytesize
+    count = read.call(start.to_i32, 2)
+    count.to_i32.times do |i|
+      at = start + 2 + i * 12
+      return 1_i64 if at + 12 > part.bytesize
+      next unless read.call(at.to_i32, 2) == 274
+      turn = read.call(at.to_i32 + 8, 2)
+      return turn >= 1 && turn <= 8 ? turn : 1_i64
+    end
+    1_i64
+  end
+
+  # Keeps nothing of the camera's notes but which side is up.
+  def self.upright(turn : Int64) : String
+    return "" if turn == 1
+    "\xFF\xE1\x00\x22Exif\0\0MM\x00\x2A\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00" + String.build { |io| io.write_byte(turn.to_u8) } + "\0\0\0\0\0\0"
+  end
+end

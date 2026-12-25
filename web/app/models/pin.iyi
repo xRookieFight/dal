@@ -1,0 +1,6 @@
+# Columns of pins (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   username    String
+#   project_id  Int64
+class Pin < ApplicationRecord
+end

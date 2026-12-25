@@ -1,0 +1,22 @@
+# Columns of events (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   project_id  Int64
+#   username    String
+#   kind        String
+#   detail      String
+#   amount      Int64
+#   title       String
+#   target      String
+#   at          Int64
+import db/db/errors::{DBError}
+
+# Something that happened in a repository, for feeds and profiles.
+#
+# kind is created, push, tag, issue, review, version, landed or clap. detail and amount fill the
+# sentence, title names what it was about and target is its path below the repository.
+class Event < ApplicationRecord
+  def self.note(project : Project, username : String, kind : String, detail : String = "", amount : Int64 = 0_i64, title : String = "", target : String = "") : Nil | DBError
+    noted = Event.create(project_id: project.id, username: username, kind: kind, detail: detail, amount: amount, title: title, target: target, at: Time.utc.to_unix)
+    noted.is_a?(DBError) ? noted : nil
+  end
+end

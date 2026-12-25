@@ -2,20 +2,28 @@ import kurt/models/errors::{NotFound}
 import kurt/controllers/errors::{Forbidden}
 
 router.error NotFound do |env, err|
-  ApplicationController.new(env).problem("Page not found.", 404)
+  page = ApplicationController.new(env)
+  page.problem(page.t("problem.missing"), 404)
 end
 router.error 404 do |env|
-  ApplicationController.new(env).problem("Page not found.", 404)
+  page = ApplicationController.new(env)
+  page.problem(page.t("problem.missing"), 404)
 end
 router.error Forbidden do |env, err|
-  ApplicationController.new(env).problem("You do not have permission to do that.", 403)
+  page = ApplicationController.new(env)
+  page.problem(page.t("problem.forbidden"), 403)
 end
 router.error 500 do |env|
-  ApplicationController.new(env).problem("Something went wrong. Please try again.", 500)
+  page = ApplicationController.new(env)
+  page.problem(page.t("problem.broken"), 500)
 end
 
 root HomeController, :index
-get "/search", HomeController, :index
+get "/explore", HomeController, :explore
+get "/search", HomeController, :explore
+get "/language", HomeController, :language_choice
+get "/avatars/:name", ProfilesController, :avatar
+post "/profile", ProfilesController, :save
 get "/users/sign_in", AccountsController, :login
 post "/users/sign_in", AccountsController, :login
 get "/users/sign_up", AccountsController, :register
@@ -27,7 +35,13 @@ post "/tokens", AccountsController, :issue
 post "/tokens/:id", AccountsController, :revoke
 get "/new", ProjectsController, :new
 post "/new", ProjectsController, :create
-get "/:owner", HomeController, :profile
+get "/:owner", ProfilesController, :show
+post "/:owner/:name/pin", ProfilesController, :pin
+post "/:owner/:name/clap", ProfilesController, :clap
+post "/:owner/:name/copy", CopiesController, :create
+get "/:owner/:name/propose", CopiesController, :propose
+post "/:owner/:name/propose", CopiesController, :propose
+post "/:owner/:name/discard", CopiesController, :discard
 get "/:owner/:name", SourcesController, :browse
 get "/:owner/:name/raw", SourcesController, :browse
 get "/:owner/:name/commits", SourcesController, :browse

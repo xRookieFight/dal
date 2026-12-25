@@ -1,1 +1,2 @@
-<h1><%= code %></h1><p><%= reason %></p><a href="/">Back to Dal</a>
+<% content_for "title" do %><%= code %><% end %>
+<section class="lost"><h1><%= code %></h1><p class="lead"><%= reason %></p><a href="/"><%= t("nav.home") %></a></section>

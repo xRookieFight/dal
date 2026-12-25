@@ -93,3 +93,39 @@ cmp unrelated "$root/merge/unrelated"
 cmp "$root/landed/topic" "$root/merge/topic"
 cd "$root/merge"
 dal check
+
+# someone who may only read works in a copy
+rm "$root/cookies"
+post /users/sign_up /users/sign_up 'username=guest&password=localtesting'
+for _ in {1..12}; do post "$repo" "$repo/clap" ''; done
+request "$url" | grep -F '<b>10</b>'
+post "$repo" "$repo/copy" ''
+copy="$repo~1"
+copy=${copy/author/guest}
+dal remote copy "$APP_URL$copy"
+printf '%s\n' stranger > stranger
+dal commit -m Stranger
+[[ $(dal push copy 2>&1 || true) == *'write access required'* ]]
+key=$(post /account /tokens 'name=client&days=1' | grep -oE '[a-f0-9]{64}')
+dal config --user "token.127.0.0.1:$port" "$key"
+dal clone "$APP_URL$copy" "$root/guest"
+cd "$root/guest"
+printf '%s\n' guest > guest
+dal commit -m Guest
+dal push
+dal remote home "$url"
+[[ $(dal push home 2>&1 || true) == *'write access required'* ]]
+post "$copy/propose" "$copy/propose" 'branch=main&target=main'
+request "$url/reviews/4" | grep -F 'Guest'
+printf '%s\n' more >> guest
+dal amend
+dal push --force
+post "$copy/propose" "$copy/propose" 'branch=main&target=main'
+request "$url/reviews/4?v=2&against=1" | grep -F 'more'
+rm "$root/cookies"
+post /users/sign_in /users/sign_in 'username=author&password=localtesting'
+post "$repo/reviews/4" "$repo/reviews/4" 'operation=land&v=2'
+request "$url/reviews/4" | grep -F '>landed<'
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$APP_URL$copy") == 404 ]]
+dal clone "$url" "$root/last"
+cmp guest "$root/last/guest"

@@ -1,0 +1,20 @@
+# Columns of claps (db/schema.json, kept up to date by `kurt db:migrate`):
+#   id          Int64
+#   project_id  Int64
+#   username    String
+#   amount      Int64
+import db/db/errors::{DBError}
+
+# Applause for a repository. One person can clap more than once, up to a limit, so the number
+# tells how much people like it and not only how many.
+class Clap < ApplicationRecord
+  def self.most : Int64
+    10_i64
+  end
+
+  def self.totals : Hash(Int64, Int64) | DBError
+    totals = {} of Int64 => Int64
+    Clap.all!.each { |clap| totals[clap.project_id] = (totals[clap.project_id]? || 0_i64) + clap.amount }
+    totals
+  end
+end

@@ -1,39 +1,40 @@
 <%= render "_header.eiy" %>
 <h2>#<%= item.number %> <%= item.title %></h2>
-<div class="row"><strong><%= item.state %></strong><a href="/<%= item.author %>"><%= item.author %></a><span><%= item.labels %></span>
+<div class="row"><strong class="<%= item.state %>"><%= t("state." + item.state) %></strong><a href="/<%= item.author %>"><%= item.author %></a><span><%= item.labels %></span>
 <% if item.state != "landed" && (@level >= 2 || viewer_name == item.author) %>
 <form method="post"><%= raw(csrf_field) %><input type="hidden" name="v" value="<%= @version %>">
-<% if item.state == "open" %><button name="operation" value="close">Close</button><% else %><button name="operation" value="reopen">Reopen</button><% end %>
-<% if review && @level >= 2 && item.state == "open" && @version == @latest %><button name="operation" value="land">Land version <%= @version %></button><% end %>
+<% if item.state == "open" %><button class="quiet" name="operation" value="close"><%= t("issue.close") %></button><% else %><button name="operation" value="reopen"><%= t("issue.reopen") %></button><% end %>
+<% if review && @level >= 2 && item.state == "open" && @version == @latest %><button name="operation" value="land"><%= t("review.land", version: @version) %></button><% end %>
 </form>
 <% end %></div>
 <% if review %>
 <form class="row">
-<label>Version<select name="v"><% versions.each do |rev| %><option value="<%= rev.version %>" <%= rev.version == @version ? "selected" : "" %>><%= rev.version %></option><% end %></select></label>
-<label>Compare against<select name="against"><option value="">Target · <%= item.target.partition("/")[2] %> at submission</option>
-<% versions.each do |rev| %><option value="<%= rev.version %>" <%= rev.version.to_s == params[:against] ? "selected" : "" %>>Version <%= rev.version %></option><% end %></select></label><button>Show diff</button></form>
-<h3>Commit stack · version <%= @version %></h3>
-<% @stack.each do |entry| %><div class="row"><a href="<%= @project.url %>/commit?rev=<%= entry.id %>"><code><%= entry.id[0, 10] %></code> <%= entry.commit.title %></a><code><%= entry.commit.change %></code></div><% end %>
+<label><%= t("review.version") %><select name="v"><% versions.each do |rev| %><option value="<%= rev.version %>" <%= rev.version == @version ? "selected" : "" %>><%= rev.version %></option><% end %></select></label>
+<label><%= t("review.against") %><select name="against"><option value=""><%= t("review.against_target", branch: item.target.partition("/")[2]) %></option>
+<% versions.each do |rev| %><option value="<%= rev.version %>" <%= rev.version.to_s == params[:against] ? "selected" : "" %>><%= t("review.version") %> <%= rev.version %></option><% end %></select></label><button class="quiet"><%= t("review.show") %></button></form>
+<h3><%= t("review.stack", version: @version) %></h3>
+<% @stack.each do |entry| %><div class="row"><a href="<%= @project.url %>/commit?rev=<%= entry.id %>"><code><%= entry.id[0, 10] %></code> <%= entry.commit.title %></a><code><%= entry.commit.change[0, 8] %></code></div><% end %>
 <%= render "_diff.eiy" %>
 <% else %>
 <p class="prose"><%= item.body %></p>
-<% if @level >= 2 || viewer_name == item.author %><form class="row" method="post"><%= raw(csrf_field) %><label>Labels<input name="labels" value="<%= item.labels %>"></label><button name="operation" value="labels">Update labels</button></form><% end %>
+<% if @level >= 2 || viewer_name == item.author %><form class="row" method="post"><%= raw(csrf_field) %><label><%= t("issue.labels") %><input name="labels" value="<%= item.labels %>"></label><button class="quiet" name="operation" value="labels"><%= t("issue.labels_save") %></button></form><% end %>
 <% end %>
-<h2>Discussion</h2>
+<h2><%= t("issue.discussion") %></h2>
 <% notes.each do |note| %>
-<article><strong><%= note.author %></strong> · <%= note.created_at %>
-<% if review %> · <a href="?v=<%= note.version %>">Version <%= note.version %></a>
-<% unless note.path.empty? %><span><%= note.path %> · line <%= note.line %></span><% end %>
-<% unless note.verdict.empty? %><strong><%= note.verdict %><%= note.version != @latest ? " (stale)" : "" %></strong><% end %><% end %>
-<p class="prose"><%= note.body %></p></article>
+<article><a href="/<%= note.author %>"><img class="avatar" src="/avatars/<%= note.author %>" alt="" width="36" height="36" loading="lazy"></a><div>
+<p class="facts"><a href="/<%= note.author %>"><strong><%= note.author %></strong></a><time title="<%= note.created_at %>"><%= age(note.created_at.to_unix) %></time>
+<% if review %><a href="?v=<%= note.version %>"><%= t("review.version") %> <%= note.version %></a>
+<% unless note.path.empty? %><span><%= note.path %> · <%= t("review.line") %> <%= note.line %></span><% end %>
+<% unless note.verdict.empty? %><strong class="verdict"><%= t("review." + note.verdict.tr(" ", "_")) %><%= note.version != @latest ? " (" + t("review.stale") + ")" : "" %></strong><% end %><% end %></p>
+<% unless note.body.empty? %><p class="prose"><%= note.body %></p><% end %></div></article>
 <% end %>
 <% if user_signed_in? %>
 <form method="post"><%= raw(csrf_field) %>
 <input name="v" type="hidden" value="<%= @version %>">
-<label>Comment<textarea name="body" maxlength="20000"></textarea></label>
-<% if review %><details><summary>Comment on a line in version <%= @version %></summary>
-<label>File path<input name="path"></label><label>Line number<input type="number" min="1" name="line"></label></details><% end %>
-<button name="operation" value="comment">Comment</button>
-<% if review && item.state == "open" %><button name="operation" value="approve">Approve</button> <button name="operation" value="request changes">Request changes</button><% end %>
+<label><%= t("issue.comment") %><textarea name="body" maxlength="20000"></textarea></label>
+<% if review %><details><summary><%= t("review.on_line", version: @version) %></summary>
+<label><%= t("review.path") %><input name="path"></label><label><%= t("review.line_number") %><input type="number" min="1" name="line"></label></details><% end %>
+<button name="operation" value="comment"><%= t("issue.comment") %></button>
+<% if review && item.state == "open" %><button class="quiet" name="operation" value="approve"><%= t("review.give_approve") %></button> <button class="quiet" name="operation" value="request changes"><%= t("review.give_changes") %></button><% end %>
 </form>
 <% end %>

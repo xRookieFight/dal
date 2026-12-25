@@ -1,0 +1,72 @@
+import dal/engine/errors::{DalError}
+import dal/engine/repository::{Repository}
+
+# Temporary copies: a place to push for whoever may only read a repository.
+class CopiesController < ApplicationController
+  before_action :account_needed
+  before_action :load_project
+
+  def create
+    return NotFound.new("Project") if @project.copy?
+    Project.sweep!
+    mine = Project.where(owner: viewer_name).where_sql("parent_id > ?", [0_i64]).all!
+    return problem(t("problem.copies", count: Project.most_copies)) if mine.size >= Project.most_copies
+    number = 1
+    while Project.where(owner: viewer_name, name: "#{@project.name}~#{number}").first?!
+      number += 1
+    end
+    repo = Repository.open(@project.path)
+    return problem(t("problem.unavailable"), 503) if repo.is_a?(DalError)
+    defer repo.close
+    # the ~ keeps the name apart from any that can be chosen
+    item = Project.create(owner: viewer_name, name: "#{@project.name}~#{number}", description: @project.description, hidden: @project.hidden, unlocked: true, parent_id: @project.id, expires: Project.next_expiry)!
+    copy = repo.copy_to(item.path)
+    if copy.is_a?(DalError)
+      item.discard!
+      return problem(t("problem.unavailable"), 503)
+    end
+    copy.close
+    redirect_to item.url
+  end
+
+  def propose
+    origin = origin_of!
+    repo = Repository.open(@project.path)!
+    defer repo.close
+    home = Repository.open(origin.path)!
+    defer home.close
+    table = repo.refs.table!
+    targets = home.refs.table!
+    ours = table.under("heads/")
+    # what differs from the default branch over there comes first
+    known = targets.under("heads/").map { |pair| pair[1] }
+    ours = ours.sorted_by { |pair| known.includes?(pair[1]) ? 1 : 0 }
+    there = "#{origin.owner}/#{origin.name}"
+    return render "projects/propose" if env.request.method == "GET"
+    from = "heads/" + params[:branch]
+    target = "heads/" + params[:target]
+    tip = table[from]? || return problem(t("problem.branch"))
+    base = targets[target]? || return problem(t("problem.branch"))
+    return problem(t("problem.nothing_new")) if home.objects.has?(tip) && home.ancestor?(tip, base)!
+    lock = File.open?(origin.path + "/web.lock", "a")
+    return problem(t("problem.unavailable"), 503) unless lock.is_a?(IyiIO)
+    defer lock.close
+    return problem(t("problem.unavailable"), 503) if lock.flock_exclusive
+    pack = repo.objects.pack(repo.missing([tip], targets.all.values)!)!
+    ticket = submit(home, origin, viewer_name, target, base, tip, pack, @project.id)
+    return problem(ticket.message, 409) if ticket.is_a?(DalError)
+    redirect_to origin.url + ticket!.link
+  end
+
+  def discard
+    origin = origin_of!
+    @project.discard!
+    redirect_to origin.url, notice: t("copy.discarded")
+  end
+
+  # The repository this one was copied from, for the person who copied it.
+  def origin_of : Project | NotFound | DBError
+    return NotFound.new("Project") unless @project.copy? && @project.owner == viewer_name
+    @project.parent! || NotFound.new("Project")
+  end
+end

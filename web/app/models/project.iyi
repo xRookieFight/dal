@@ -5,9 +5,33 @@
 #   description  String
 #   hidden       Bool
 #   unlocked     Bool
+#   parent_id    Int64
+#   expires      Int64
+import std/file_utils::{FileUtils}
 import db/db/errors::{DBError}
 
+# A repository. One with a parent is a temporary copy of it: made to propose something, seen by
+# whoever may see the parent, and gone some time after its last push.
 class Project < ApplicationRecord
+  def self.copy_days : Int64
+    14_i64
+  end
+
+  def self.most_copies : Int32
+    5
+  end
+
+  def self.next_expiry : Int64
+    Time.utc.to_unix + Project.copy_days * 86400
+  end
+
+  # Drops the copies whose time has come. They cannot be opened from that moment on, so it does
+  # not matter when this happens.
+  def self.sweep : Nil | DBError
+    Project.where_sql("parent_id > 0 AND expires <= ?", [Time.utc.to_unix]).all!.each(&.discard!)
+    nil
+  end
+
   def url : String
     "/#{owner}/#{name}"
   end
@@ -16,7 +40,22 @@ class Project < ApplicationRecord
     (Program.env("DAL_DATA") || "data") + "/#{id}"
   end
 
+  def copy? : Bool
+    parent_id > 0
+  end
+
+  def parent : Project? | DBError
+    copy? ? Project.find?(parent_id) : nil
+  end
+
+  # 0 for nothing, then reading, writing and managing. Nobody manages a copy.
   def level(viewer : String) : Int32 | DBError
+    if copy?
+      return 0 if expires <= Time.utc.to_unix
+      origin = parent!
+      return 0 if origin.nil? || origin.level(viewer)! == 0
+      return owner == viewer ? 2 : 1
+    end
     return 3 if owner == viewer && !viewer.empty?
     unless viewer.empty?
       if member = Membership.where(project_id: id, username: viewer).first?!
@@ -31,5 +70,20 @@ class Project < ApplicationRecord
   def next_number : Int64 | DBError
     last = Ticket.where(project_id: id).order_desc(:number).first?!
     last ? last.number + 1 : 1_i64
+  end
+
+  # Removes the repository, everything that was said about it and its copies.
+  def discard : Nil | DBError
+    place = path
+    Project.where(parent_id: id).all!.each(&.discard!)
+    [Membership.where(project_id: id).delete_all!, Pin.where(project_id: id).delete_all!, Clap.where(project_id: id).delete_all!, Event.where(project_id: id).delete_all!]
+    Ticket.where(project_id: id).all!.each do |ticket|
+      Revision.where(ticket_id: ticket.id).delete_all!
+      Note.where(ticket_id: ticket.id).delete_all!
+    end
+    Ticket.where(project_id: id).delete_all!
+    Project.where(id: id).delete_all!
+    FileUtils.rm_rf(place)
+    nil
   end
 end

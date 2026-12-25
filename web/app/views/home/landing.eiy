@@ -1,0 +1,45 @@
+<% content_for "title" do %><%= t("landing.title") %><% end %>
+<% content_for "hero" do %>
+<section class="hero"><div>
+<div class="pitch">
+<h1><%= t("landing.headline") %></h1>
+<p><%= t("landing.lead") %></p>
+<p class="actions"><a class="button" href="/users/sign_up"><%= t("landing.join") %></a><a href="/explore"><%= t("landing.look") %></a></p>
+</div>
+<svg class="branch" viewBox="0 0 520 440" aria-hidden="true">
+<path class="wood" d="M24 432C96 372 128 330 178 288S300 214 344 160 420 74 474 26"/>
+<path class="wood thin" d="M178 288C240 290 292 312 352 350"/>
+<path class="wood thin" d="M262 226C246 176 214 132 170 104"/>
+<g class="leaf"><path d="M104 366c-46 4-74-18-84-62 46-6 76 16 84 62z"/><path d="M344 160c-40-24-50-60-28-100 40 24 50 60 28 100z"/><path d="M412 92c44-14 80 2 100 44-44 14-80-2-100-44z"/><path d="M170 104c-46-2-70-28-70-74 46 2 70 28 70 74z"/><path d="M352 350c30-34 68-38 108-14-30 34-68 38-108 14z"/><path d="M262 226c44-6 74 14 88 54-44 6-74-14-88-54z"/></g>
+<path class="taken" d="M216 144c-4-42 14-68 54-80 4 42-14 68-54 80z"/>
+<path class="taken" d="M290 306c0 44-24 68-70 70 0-44 24-68 70-70z"/>
+<g class="knot"><circle cx="104" cy="366" r="6"/><circle cx="178" cy="288" r="6"/><circle cx="262" cy="226" r="6"/><circle cx="344" cy="160" r="6"/><circle cx="412" cy="92" r="6"/></g>
+</svg>
+</div></section>
+<% end %>
+<section class="session" aria-label="<%= t("landing.session") %>">
+<div><pre><b>$</b> dal status
+On main
+  added    tree.txt
+<b>$</b> dal commit -m "Grow a leaf"
+<i class="n">669e4dfb1e</i>  Grow a leaf</pre><div><h2><%= t("landing.commit") %></h2><p><%= t("landing.commit_text") %></p></div></div>
+<div><pre><b>$</b> dal amend -m "Grow two leaves"
+<i class="n">408d908dfe</i>  Grow two leaves
+<b>$</b> dal log
+<i class="n">408d908dfe</i>  change <i class="f">d9f839f3</i>  <i class="k">main</i></pre><div><h2><%= t("landing.change") %></h2><p><%= t("landing.change_text") %></p></div></div>
+<div><pre><b>$</b> dal undo
+Took back: amend Grow two leaves
+<b>$</b> dal log
+<i class="n">669e4dfb1e</i>  change <i class="f">d9f839f3</i>  <i class="k">main</i></pre><div><h2><%= t("landing.undo") %></h2><p><%= t("landing.undo_text") %></p></div></div>
+</section>
+<section class="here">
+<h2><%= t("landing.site") %></h2>
+<dl>
+<dt><%= t("landing.review") %></dt><dd><%= t("landing.review_text") %></dd>
+<dt><%= t("landing.copy") %></dt><dd><%= t("landing.copy_text", days: Project.copy_days) %></dd>
+<dt><%= t("landing.clap") %></dt><dd><%= t("landing.clap_text", most: Clap.most) %></dd>
+</dl>
+</section>
+<% unless projects.empty? %><section><h2><%= t("landing.public") %></h2>
+<ul class="repos"><% projects.each do |item| %><%= render "_project.eiy" %><% end %></ul>
+<p><a href="/explore"><%= t("landing.look") %></a></p></section><% end %>

@@ -1,26 +1,38 @@
 <!doctype html>
-<html lang="en">
+<html lang="<%= language %>">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title><%= yield_content "title" %> · Dal</title>
+<link rel="icon" href="/assets/leaf.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-<header><nav>
+<a class="skip" href="#main"><%= t("nav.skip") %></a>
+<header class="top"><nav aria-label="<%= t("nav.site") %>">
 <a class="brand" href="/">Dal</a>
-<form action="/search"><input aria-label="Search repositories" type="search" name="q" placeholder="Find a repository"></form>
+<form action="/search" role="search"><input aria-label="<%= t("nav.search") %>" type="search" name="q" maxlength="100" placeholder="<%= t("nav.search_hint") %>"></form>
+<a href="/explore"><%= t("nav.explore") %></a>
 <% if account_user = current_user %>
-<a href="/new">New repository</a><a href="/account"><%= account_user.username %></a>
-<form action="/users/sign_out" method="post"><%= raw(csrf_field) %><button class="link">Sign out</button></form>
+<a href="/new"><%= t("nav.new") %></a>
+<details class="menu"><summary><img class="avatar" src="/avatars/<%= account_user.username %>" alt="" width="32" height="32"><span><%= account_user.username %></span></summary>
+<div><a href="/<%= account_user.username %>"><%= t("nav.profile") %></a>
+<a href="/account"><%= t("nav.account") %></a>
+<form action="/users/sign_out" method="post"><%= raw(csrf_field) %><button class="link"><%= t("nav.sign_out") %></button></form></div></details>
 <% else %>
-<a href="/users/sign_in">Sign in</a><a href="/users/sign_up">Sign up</a>
+<a href="/users/sign_in"><%= t("nav.sign_in") %></a><a class="join" href="/users/sign_up"><%= t("nav.sign_up") %></a>
 <% end %>
 </nav></header>
-<main>
+<%= yield_content "hero" %>
+<main id="main">
 <% if notice = flash?("notice") %><p role="status"><%= notice %></p><% end %>
 <% if alert = flash?("alert") %><p role="alert"><%= alert %></p><% end %>
 <%= content %>
 </main>
+<footer><div>
+<span><%= t("footer.line") %></span>
+<a href="https://github.com/xRookieFight/dal"><%= t("footer.source") %></a>
+<span class="languages"><% LANGUAGES.each do |pair| %><a href="/language?to=<%= pair[0] %>&amp;back=<%= here %>" hreflang="<%= pair[0] %>" lang="<%= pair[0] %>" <%= raw(pair[0] == language ? "aria-current=\"true\"" : "") %>><%= pair[1] %></a><% end %></span>
+</div></footer>
 </body>
 </html>

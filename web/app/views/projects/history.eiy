@@ -1,12 +1,12 @@
 <%= render "_header.eiy" %>
-<h2>Commits<% unless path.empty? %> / <%= path %><% end %></h2>
+<h2><%= t("tab.commits") %><% unless path.empty? %> / <%= path %><% end %></h2>
 <% entries.first(30).each do |entry| %>
 <div class="row">
 <a href="commit?rev=<%= entry.id %>"><code><%= entry.id[0, 10] %></code> <%= entry.commit.title %></a>
 <span><%= entry.commit.author.name %></span>
 <time title="<%= Time.from_unix(entry.commit.committer.time) %>"><%= age(entry.commit.committer.time) %></time>
-<a href="<%= @project.url %>?rev=<%= entry.id %>">Browse</a>
+<a href="<%= @project.url %>?rev=<%= entry.id %>"><%= t("repo.browse") %></a>
 </div>
 <% end %>
-<nav><% if page > 1 %><a href="?rev=<%= id %>&amp;path=<%= encode(path) %>&amp;page=<%= page - 1 %>">Newer</a><% end %>
-<% if entries.size > 30 %><a href="?rev=<%= id %>&amp;path=<%= encode(path) %>&amp;page=<%= page + 1 %>">Older</a><% end %></nav>
+<nav class="pages" aria-label="<%= t("repo.pages") %>"><% if page > 1 %><a href="?rev=<%= id %>&amp;path=<%= encode(path) %>&amp;page=<%= page - 1 %>"><%= t("repo.newer") %></a><% end %>
+<% if entries.size > 30 %><a href="?rev=<%= id %>&amp;path=<%= encode(path) %>&amp;page=<%= page + 1 %>"><%= t("repo.older") %></a><% end %></nav>

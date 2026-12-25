@@ -1,0 +1,3 @@
+<li><div><a class="repo" href="<%= item.url %>"><span><%= item.owner %> /</span> <strong><%= item.name %></strong></a><% if item.hidden %> <small><%= t("repo.private") %></small><% end %>
+<% unless item.description.empty? %><p><%= item.description %></p><% end %></div>
+<% if applause_of(totals, item) > 0 %><span class="applause" title="<%= tn("clap.count", applause_of(totals, item)) %>"><%= render "_clap.eiy" %><%= applause_of(totals, item) %></span><% end %></li>

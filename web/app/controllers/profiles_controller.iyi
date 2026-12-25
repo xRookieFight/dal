@@ -1,0 +1,117 @@
+import std/file::{File}
+import std/math::{Math}
+import std/digest::{SHA256}
+
+class ProfilesController < ApplicationController
+  before_action :account_needed, only: [:save, :pin]
+  before_action :load_project, only: [:pin, :clap]
+  before_action :refuse_copy, only: [:pin, :clap]
+
+  def show
+    person = User.username(params[:owner]).first!
+    mine = person.username == viewer_name
+    totals = Clap.totals!
+    projects = Project.where(owner: person.username, parent_id: 0_i64).order_desc(:id).all!.select { |item| item.level(viewer_name)! > 0 }
+    pinned = [] of Project
+    Pin.where(username: person.username).order(:id).all!.each do |pin|
+      item = Project.find?(pin.project_id)! || next
+      pinned << item if item.level(viewer_name)! > 0
+    end
+    liked = [] of Project
+    Clap.where(username: person.username).order_desc(:id).limit(30).all!.each do |clap|
+      item = Project.find?(clap.project_id)! || next
+      liked << item if item.owner != person.username && item.level(viewer_name)! > 0
+    end
+    since = Time.utc.to_unix - 366 * 86400
+    past = Event.where(username: person.username).where_sql("at > ?", [since]).order_desc(:id).limit(5000).all!
+    seen = visible(past, 5000)!
+    rings = months(seen.map { |pair| pair[0] })
+    events = seen.first(12)
+    render "profiles/show"
+  end
+
+  # The last twelve months, oldest first, and how much happened in each.
+  def months(events : Array(Event)) : Array({String, Int32})
+    now = Time.utc
+    counts = {} of String => Int32
+    12.times do |i|
+      month = now.year * 12 + now.month - 12 + i
+      counts["#{month // 12}-#{(month % 12 + 1).to_s.rjust(2, '0')}"] = 0
+    end
+    events.each do |event|
+      key = Time.from_unix(event.at).to_s("%Y-%m")
+      counts[key] = counts[key] + 1 if counts.has_key?(key)
+    end
+    counts.map { |month, count| {month, count} }
+  end
+
+  def avatar
+    person = User.username(params[:name]).first!
+    env.response.headers["Cache-Control"] = "public, max-age=60"
+    file = person.avatar.attachment!
+    return env.send_file(file.path, file.content_type) if file
+    env.response.content_type = "image/svg+xml"
+    leaf(person.username)
+  end
+
+  # A branch for people without a picture. The name alone decides how it grows.
+  def leaf(name : String) : String
+    hash = SHA256.new.update(name).hexfinal
+    bits = hash[0, 7].to_i(16)
+    ground, leaves = [{"#dcebdd", "#1d6b4c"}, {"#f6e3b6", "#8a5a10"}, {"#d9e6ec", "#28566b"}, {"#f4d9cf", "#93402a"}, {"#e4e0ef", "#54467f"}, {"#12382e", "#ffc155"}][hash[8, 4].to_i(16) % 6]
+    String.build do |io|
+      io << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" fill=\"" << ground << "\"/><g fill=\"" << leaves << "\"><path d=\"M31 60Q30 32 33 9L34 9Q34 32 34 60z\"/>"
+      4.times do |i|
+        y = 50 - i * 11
+        [-1, 1].each_with_index do |side, k|
+          grown = (bits >> (i * 4 + k * 2)) & 3
+          next if grown == 0
+          size = 7 + grown * 4
+          io << "<path d=\"M32 " << y << "q" << side * size // 3 << " -" << size * 3 // 4 << " " << side * size << " -" << size * 3 // 4 << "q" << -side * size // 8 << " " << size * 3 // 4 << " " << -side * size << " " << size * 3 // 4 << "z\"/>"
+        end
+      end
+      io << "<path d=\"M33 14q-6 -6 0 -12q6 6 0 12z\"/></g></svg>"
+    end
+  end
+
+  def save
+    user = current_user || return Unauthorized.new
+    bio = params[:bio].strip
+    return problem(t("problem.bio")) if bio.bytesize > 500
+    if upload = uploaded_file(:avatar)
+      return problem(t("problem.picture")) if upload.size > Picture::LIMIT
+      picture = Picture.clean(File.read(upload.path)) || return problem(t("problem.picture"))
+      user.avatar.attach(picture, picture.starts_with?("\x89PNG") ? "avatar.png" : "avatar.jpg")!
+    elsif params[:plain] == "1"
+      user.avatar.purge!
+    end
+    user.update(bio: bio)!
+    redirect_to "/" + user.username
+  end
+
+  def pin
+    known = Pin.where(username: viewer_name, project_id: @project.id).first?!
+    if known
+      known.destroy!
+    else
+      return problem(t("problem.pins")) if Pin.where(username: viewer_name).count! >= 6
+      return Forbidden.new unless @project.owner == viewer_name || Membership.where(project_id: @project.id, username: viewer_name).first?!
+      Pin.create(username: viewer_name, project_id: @project.id)!
+    end
+    redirect_to "/" + viewer_name
+  end
+
+  def clap
+    return redirect_to("/users/sign_in", alert: t("problem.clap_sign_in")) unless user_signed_in?
+    known = Clap.where(project_id: @project.id, username: viewer_name).first?!
+    if params[:back] == "1"
+      known.destroy! if known
+    elsif known
+      known.update(amount: known.amount + 1)! if known.amount < Clap.most
+    else
+      Clap.create(project_id: @project.id, username: viewer_name, amount: 1_i64)!
+      Event.note(@project, viewer_name, "clap")! unless Event.where(project_id: @project.id, username: viewer_name, kind: "clap").first?!
+    end
+    redirect_to @project.url
+  end
+end

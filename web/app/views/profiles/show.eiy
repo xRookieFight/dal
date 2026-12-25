@@ -1,0 +1,28 @@
+<% content_for "title" do %><%= person.username %><% end %>
+<section class="person">
+<img class="avatar" src="/avatars/<%= person.username %>" alt="<%= t("profile.picture_of", name: person.username) %>" width="144" height="144">
+<div><h1><%= person.username %></h1>
+<% if !person.bio.empty? %><p class="prose"><%= person.bio %></p><% elsif mine %><p class="empty"><%= t("profile.no_bio") %></p><% end %>
+<p class="facts"><span><%= tn("profile.repositories", projects.size) %></span><span><%= t("profile.since", date: person.created_at.to_s("%Y-%m-%d")) %></span><% if mine %><a href="/account"><%= t("profile.edit") %></a><% end %></p></div>
+<figure><svg viewBox="0 0 200 200" role="img" aria-label="<%= t("profile.rings", count: past.size) %>">
+<% rings.each_with_index do |ring, i| %><circle cx="100" cy="100" r="<%= 9 + i * 7.6 %>" class="<%= ring[1] == 0 ? "still" : "grown" %>" stroke-width="<%= ring[1] == 0 ? 0.8 : 1.4 + 0.5 * Math.sqrt(ring[1].clamp(1, 60).to_f) %>"><title><%= ring[0] %> · <%= ring[1] %></title></circle><% end %>
+</svg><figcaption><%= t("profile.rings", count: past.size) %></figcaption></figure>
+</section>
+<% unless pinned.empty? %><section><h2><%= t("profile.pinned") %></h2>
+<ul class="pins"><% pinned.each do |item| %><li><a class="repo" href="<%= item.url %>"><% if item.owner != person.username %><span><%= item.owner %> /</span> <% end %><strong><%= item.name %></strong></a><p><%= item.description %></p>
+<div><% if applause_of(totals, item) > 0 %><span class="applause"><%= render "../home/_clap.eiy" %><%= applause_of(totals, item) %></span><% end %>
+<% if mine %><form method="post" action="<%= item.url %>/pin"><%= raw(csrf_field) %><button class="link"><%= t("profile.unpin") %></button></form><% end %></div></li><% end %></ul></section><% end %>
+<div class="sides">
+<section><h2><%= t("profile.repositories_title") %></h2>
+<% if projects.empty? %><p class="empty"><%= t(mine ? "feed.no_projects" : "profile.nothing") %></p><% end %>
+<ul class="repos"><% projects.each do |item| %><li><div><a class="repo" href="<%= item.url %>"><strong><%= item.name %></strong></a><% if item.hidden %> <small><%= t("repo.private") %></small><% end %>
+<% unless item.description.empty? %><p><%= item.description %></p><% end %></div>
+<% if applause_of(totals, item) > 0 %><span class="applause"><%= render "../home/_clap.eiy" %><%= applause_of(totals, item) %></span><% end %>
+<% if mine && !pinned.any? { |one| one.id == item.id } %><form method="post" action="<%= item.url %>/pin"><%= raw(csrf_field) %><button class="link"><%= t("profile.pin") %></button></form><% end %></li><% end %></ul></section>
+<aside>
+<% unless events.empty? %><section><h2><%= t("profile.activity") %></h2>
+<ol class="events small"><% events.each do |pair| %><% event, project = pair %><li><div><p><%= raw(told(event, project)) %></p></div><time title="<%= Time.from_unix(event.at) %>"><%= age(event.at) %></time></li><% end %></ol></section><% end %>
+<% unless liked.empty? %><section><h2><%= t("profile.applauded") %></h2>
+<ul class="short"><% liked.each do |item| %><li><a href="<%= item.url %>"><span><%= item.owner %> /</span> <strong><%= item.name %></strong></a></li><% end %></ul></section><% end %>
+</aside>
+</div>

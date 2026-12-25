@@ -1,2 +1,5 @@
-<h1><%= name %></h1><p>Copy this token now. You will only see it once.</p>
-<code id="token"><%= token %></code><p><a href="/account">Manage tokens</a></p>
+<% content_for "title" do %><%= name %><% end %>
+<h1><%= name %></h1><p><%= t("account.token_copy") %></p>
+<p><code id="token"><%= token %></code></p>
+<pre class="plain">dal login <%= Program.env("APP_URL") || "http://127.0.0.1:3000" %></pre>
+<p><a href="/account"><%= t("account.token_manage") %></a></p>

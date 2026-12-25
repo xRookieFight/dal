@@ -1,0 +1,285 @@
+# kurt speaks one language per process, en. The language of a page is the name below it.
+en:
+ en:
+  nav:
+    site: Site
+    skip: Skip to the content
+    home: Back to Dal
+    search: Search repositories and people
+    search_hint: Find a repository
+    explore: Explore
+    new: New repository
+    profile: Profile
+    account: Account
+    sign_in: Sign in
+    sign_up: Sign up
+    sign_out: Sign out
+    repository: Repository
+  footer:
+    line: Dal is free software, written in İyi.
+    source: Source code
+  age:
+    now: just now
+    minutes: "%{count} min ago"
+    hours: "%{count} hr ago"
+    yesterday: yesterday
+    days: "%{count} days ago"
+  left:
+    hours:
+      one: "%{count} hour left"
+      other: "%{count} hours left"
+    days:
+      one: "%{count} day left"
+      other: "%{count} days left"
+  landing:
+    title: Version control
+    headline: History you can take back.
+    lead: Dal keeps every version of your work in its own format. No staging area to feed, and no step you cannot undo.
+    join: Create an account
+    look: Browse repositories
+    session: A session at the command line
+    commit: Commit what you see
+    commit_text: There is no index in between. A commit takes the files as they are, or only the ones you name.
+    change: A change keeps its name
+    change_text: The commit gets a new id when you amend it. The change id stays, so a review goes on where it was instead of starting over.
+    undo: Undo is a command
+    undo_text: Every commit, amend, merge and switch is written down as an operation. Take back the last one, or the one before it.
+    site: On this site
+    review: Reviews with versions
+    review_text: Send a stack of commits, amend it and send it again. The site compares any two versions, and approvals say which one they were for.
+    copy: Copies that clean up
+    copy_text: No write access? Make a temporary copy, push to it and propose your branch. It disappears once your work has landed, or %{days} days after your last push.
+    clap: Applause
+    clap_text: Clap up to %{most} times for a repository you like. Once for nice, more for the one that saved your weekend.
+    public: Public repositories
+  feed:
+    title: Feed
+    reviews: Open reviews
+    activity: Recent activity
+    elsewhere: Happening elsewhere
+    follow: Your own repositories are quiet. This is what others are up to.
+    quiet: Nothing has happened here yet. Push something and it shows up.
+    yours: Your repositories
+    all: All of them
+    no_projects: You have no repositories yet.
+    copies: Temporary copies
+  explore:
+    title: Explore
+    results: "Results for “%{query}”"
+    none: There are no public repositories yet.
+    not_found: No repository matches.
+  event:
+    created: "%{who} created %{where}"
+    push:
+      one: "%{who} pushed a commit to %{detail} in %{where}"
+      other: "%{who} pushed %{count} commits to %{detail} in %{where}"
+    tag: "%{who} tagged %{detail} in %{where}"
+    issue: "%{who} opened issue %{detail} in %{where}"
+    review: "%{who} sent review %{detail} to %{where}"
+    version: "%{who} sent version %{count} of review %{detail} in %{where}"
+    landed: "%{who} landed review %{detail} in %{where}"
+    clap: "%{who} applauded %{where}"
+  clap:
+    verb: Clap
+    hint: "You can clap up to %{most} times"
+    back: "Take back your %{count}"
+    count:
+      one: "%{count} clap"
+      other: "%{count} claps"
+  profile:
+    picture_of: "Picture of %{name}"
+    no_bio: Say something about yourself on your account page.
+    edit: Edit profile
+    since: "Here since %{date}"
+    repositories:
+      one: "%{count} repository"
+      other: "%{count} repositories"
+    repositories_title: Repositories
+    nothing: No repositories to see.
+    pinned: Pinned
+    pin: Pin
+    unpin: Unpin
+    activity: Recent activity
+    applauded: Applauded
+    rings: "%{count} things in twelve months, a ring for each month"
+  account:
+    username: Username
+    username_hint: Use lowercase letters, digits and single hyphens between words.
+    password: Password
+    known: Already have an account?
+    unknown: New here?
+    picture: Profile photo
+    picture_hint: PNG or JPEG up to 2 MB. Where and with what it was taken is removed.
+    plain: Go back to the drawn leaf
+    bio: Biography
+    save: Save profile
+    tokens: Access tokens
+    tokens_hint: The dal command signs in with a token.
+    used: Last used
+    expires: Expires
+    never: never
+    revoke: Revoke
+    token_name: Token name
+    token_days: Lifetime in days, optional
+    token_create: Create token
+    token_copy: Copy this token now. You will only see it once.
+    token_manage: Manage tokens
+    password_title: Change password
+    password_current: Current password
+    password_new: New password
+    password_changed: Password changed.
+  tab:
+    files: Files
+    commits: Commits
+    refs: Branches and tags
+    compare: Compare
+    issues: Issues
+    reviews: Reviews
+    settings: Settings
+  repo:
+    private: Private
+    public: Public
+    name: Repository name
+    description: Description
+    branch: Default branch
+    make_private: Private repository
+    create: Create repository
+    empty: No commits yet
+    files: Files and latest commits
+    folder: Folder
+    folder_history: Folder history
+    file_history: File history
+    history_of: "History for %{name}"
+    raw: Download raw
+    no_preview: Preview unavailable for binary or large files.
+    browse: Browse
+    browse_files: Browse files
+    pages: Pages
+    newer: Newer
+    older: Older
+    branches_title: Branches
+    tags_title: Tags
+    default: Default
+    nothing: Nothing here yet.
+    languages: Languages
+    file_count:
+      one: "%{count} file"
+      other: "%{count} files"
+    branches:
+      one: "%{count} branch"
+      other: "%{count} branches"
+    tags:
+      one: "%{count} tag"
+      other: "%{count} tags"
+    commits:
+      one: "%{count} commit"
+      other: "%{count} commits"
+  settings:
+    unlocked: Allow force pushes and deletion of the default branch
+    save: Save settings
+    members: Collaborators
+    access: Access
+    member: Update collaborator
+    delete: Delete repository
+    delete_text: This removes the repository, its issues, its reviews and every copy of it for good. Type its name to go on.
+  access:
+    read: Read
+    write: Write
+    admin: Admin
+    remove: Remove
+  copy:
+    badge: Temporary copy
+    make: Make a copy
+    hint: "A copy of your own to push to, gone %{days} days after its last push"
+    of: A temporary copy of
+    until: "%{left}, a push starts the time again."
+    propose: Propose changes
+    discard: Discard
+    discarded: The copy is gone.
+    propose_title: "Propose changes to %{name}"
+    propose_text: This opens a review there. Propose the same change again after amending it and the review gets a new version.
+    branch: Your branch
+    target: Into
+    send: Send for review
+    empty: There is nothing to propose yet.
+    work: Work on this copy
+  compare:
+    title: Compare revisions
+    from: From
+    to: To
+  diff:
+    added: added
+    deleted: deleted
+    modified: modified
+    renamed: renamed
+    binary: Binary contents differ.
+    truncated: Large changes omitted. Use dal diff to see all changes.
+  state:
+    open: open
+    closed: closed
+    landed: landed
+  issue:
+    new: New issue
+    title: Title
+    labels: Labels
+    labels_hint: Labels, separated by commas
+    labels_save: Update labels
+    open: Open issue
+    close: Close
+    reopen: Reopen
+    discussion: Discussion
+    comment: Comment
+  review:
+    how: Send your commits from the command line. Amend and send again to add a version.
+    how_copy: Without a clone, make a copy of the repository on this site and propose from there.
+    version: Version
+    against: Compare against
+    against_target: "Target · %{branch} at submission"
+    show: Show diff
+    stack: "Commit stack · version %{version}"
+    land: "Land version %{version}"
+    line: line
+    line_number: Line number
+    path: File path
+    on_line: "Comment on a line in version %{version}"
+    approve: approve
+    request_changes: request changes
+    stale: stale
+    give_approve: Approve
+    give_changes: Request changes
+  problem:
+    missing: There is nothing here, or you may not see it.
+    forbidden: You may not do that here.
+    broken: Something went wrong on our side.
+    unavailable: The repository cannot be reached right now. Try again in a moment.
+    sign_in_first: Sign in to go on.
+    search: Search for something shorter.
+    bio: Keep the biography below 500 bytes.
+    picture: "Choose a PNG or JPEG up to 2 MB and 4096 pixels a side."
+    pins: You can pin up to six repositories.
+    clap_sign_in: Sign in to clap.
+    username: Invalid username.
+    username_taken: Choose a different username.
+    password: Use 8 to 72 bytes for your password.
+    current_password: Check your current password.
+    register: Unable to register.
+    sign_in: Incorrect username or password.
+    token: Enter a name and a valid lifetime.
+    repository: Invalid repository name or description.
+    repository_taken: Repository already exists.
+    branch: Choose an existing branch with a valid name.
+    member: Unknown collaborator.
+    access: Invalid permission.
+    confirmation: Enter the repository name to confirm.
+    revision: Invalid revision.
+    path: There is no such path here.
+    issue: Check the title, description and labels.
+    old_version: There is a newer version. Reload the page.
+    line: Choose a file and line in this version.
+    landed: A landed review is final.
+    comment: Enter a comment up to 20000 bytes.
+    operation: Unknown action.
+    target_gone: The target branch was deleted.
+    conflict: "Conflicting files: %{files}"
+    copies: "You can have %{count} temporary copies at a time. Discard one first."
+    nothing_new: That branch has nothing the target does not have.

@@ -1,8 +1,9 @@
-<% label = registering ? "Sign up" : "Sign in" %>
+<% label = t(registering ? "nav.sign_up" : "nav.sign_in") %>
 <% content_for "title" do %><%= label %><% end %>
-<h1><%= label %></h1>
+<section class="narrow"><h1><%= label %></h1>
 <form method="post"><%= raw(csrf_field) %>
-<label>Username<input name="username" autocomplete="username" maxlength="40" required></label>
-<% if registering %><p>Use lowercase letters, digits and single hyphens between words.</p><% end %>
-<label>Password<input name="password" type="password" autocomplete="<%= registering ? "new-password" : "current-password" %>" minlength="8" required></label>
+<label><%= t("account.username") %><input name="username" autocomplete="username" maxlength="40" required></label>
+<% if registering %><p class="hint"><%= t("account.username_hint") %></p><% end %>
+<label><%= t("account.password") %><input name="password" type="password" autocomplete="<%= registering ? "new-password" : "current-password" %>" minlength="8" required></label>
 <button><%= label %></button></form>
+<p><% if registering %><%= t("account.known") %> <a href="/users/sign_in"><%= t("nav.sign_in") %></a><% else %><%= t("account.unknown") %> <a href="/users/sign_up"><%= t("nav.sign_up") %></a><% end %></p></section>

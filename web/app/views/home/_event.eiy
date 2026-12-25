@@ -1,0 +1,4 @@
+<li><a href="/<%= event.username %>" tabindex="-1" aria-hidden="true"><img class="avatar" src="/avatars/<%= event.username %>" alt="" width="36" height="36" loading="lazy"></a>
+<div><p><%= raw(told(event, project)) %></p>
+<% unless event.title.empty? %><p class="about"><a href="<%= project.url + event.target %>"><%= event.title %></a></p><% end %></div>
+<time title="<%= Time.from_unix(event.at) %>"><%= age(event.at) %></time></li>

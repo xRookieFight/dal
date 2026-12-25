@@ -1,6 +1,6 @@
-<% if @truncated %><p role="status">Large changes omitted. Use dal diff to see all changes.</p><% end %>
-<% @diffs.each do |diff| %>
-<h3><%= diff.change.status %> · <%= diff.change.path %></h3>
-<% if diff.binary %><p>Binary contents differ.</p><% end %>
-<pre><% diff.hunks.each do |hunk| %><span class="line meta"><%= hunk.header %></span><% hunk.lines.each do |row| %><span class="line <%= row.sign == '+' ? "add" : (row.sign == '-' ? "del" : "") %>"><b><%= row.old > 0 ? row.old.to_s : "" %></b><b><%= row.new > 0 ? row.new.to_s : "" %></b><%= row.sign %> <%= row.text.chomp %></span><% end %><% end %></pre>
+<% if @truncated %><p role="status"><%= t("diff.truncated") %></p><% end %>
+<% @diffs.each do |shown| %><% diff, before, after = shown %>
+<h3><span class="change"><%= t("diff." + diff.change.status) %></span> <%= diff.change.path %></h3>
+<% if diff.binary %><p class="empty"><%= t("diff.binary") %></p><% end %>
+<pre class="code"><% diff.hunks.each do |hunk| %><span class="line meta"><%= hunk.header %></span><% hunk.lines.each do |row| %><span class="line <%= row.sign == '+' ? "add" : (row.sign == '-' ? "del" : "") %>"><b><%= row.old > 0 ? row.old.to_s : "" %></b><b><%= row.new > 0 ? row.new.to_s : "" %></b><%= row.sign %> <%= raw(painted(row, before, after)) %></span><% end %><% end %></pre>
 <% end %>

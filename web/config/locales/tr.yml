@@ -1,0 +1,285 @@
+# kurt speaks one language per process, en. The language of a page is the name below it.
+en:
+ tr:
+  nav:
+    site: Site
+    skip: İçeriğe geç
+    home: Dal'a dön
+    search: Depo ve kişi ara
+    search_hint: Depo bul
+    explore: Keşfet
+    new: Yeni depo
+    profile: Profil
+    account: Hesap
+    sign_in: Giriş yap
+    sign_up: Kaydol
+    sign_out: Çıkış yap
+    repository: Depo
+  footer:
+    line: Dal özgür yazılımdır, İyi ile yazıldı.
+    source: Kaynak kod
+  age:
+    now: az önce
+    minutes: "%{count} dk önce"
+    hours: "%{count} sa önce"
+    yesterday: dün
+    days: "%{count} gün önce"
+  left:
+    hours:
+      one: "%{count} saat kaldı"
+      other: "%{count} saat kaldı"
+    days:
+      one: "%{count} gün kaldı"
+      other: "%{count} gün kaldı"
+  landing:
+    title: Sürüm kontrolü
+    headline: Geri alabildiğin bir geçmiş.
+    lead: Dal, işinin her sürümünü kendi biçiminde saklar. Doldurman gereken bir hazırlık alanı yok, geri alamayacağın bir adım da yok.
+    join: Hesap aç
+    look: Depolara göz at
+    session: Komut satırında bir oturum
+    commit: Gördüğünü kaydet
+    commit_text: Arada bir indeks yok. Commit, dosyaları olduğu gibi alır, istersen yalnızca adını verdiklerini.
+    change: Değişikliğin adı kalır
+    change_text: Commit'i düzelttiğinde kimliği yenilenir ama değişikliğin kimliği aynı kalır. Böylece inceleme baştan başlamaz, kaldığı yerden sürer.
+    undo: Geri almak bir komut
+    undo_text: Her commit, düzeltme, birleştirme ve dal değişimi bir işlem olarak yazılır. Sonuncuyu geri al, istersen ondan öncekini de.
+    site: Bu sitede
+    review: Sürümlü incelemeler
+    review_text: Bir dizi commit gönder, düzelt, yeniden gönder. Site istediğin iki sürümü karşılaştırır, onaylar da hangi sürüme verildiğini söyler.
+    copy: Kendini toplayan kopyalar
+    copy_text: Yazma iznin yok mu? Geçici bir kopya aç, ona gönder ve dalını öner. İşin birleşince ya da son göndermenden %{days} gün sonra kopya kendiliğinden silinir.
+    clap: Alkış
+    clap_text: Beğendiğin depoyu %{most} defaya kadar alkışla. Güzelse bir kez, hafta sonunu kurtardıysa daha çok.
+    public: Herkese açık depolar
+  feed:
+    title: Akış
+    reviews: Açık incelemeler
+    activity: Son hareketler
+    elsewhere: Başka yerlerde olanlar
+    follow: Kendi depoların sessiz. Diğerleri bunlarla uğraşıyor.
+    quiet: Burada henüz bir şey olmadı. Bir şey gönder, burada görünür.
+    yours: Depoların
+    all: Hepsi
+    no_projects: Henüz bir depon yok.
+    copies: Geçici kopyalar
+  explore:
+    title: Keşfet
+    results: "“%{query}” için sonuçlar"
+    none: Henüz herkese açık bir depo yok.
+    not_found: Eşleşen depo yok.
+  event:
+    created: "%{who}, %{where} deposunu oluşturdu"
+    push:
+      one: "%{who}, %{where} deposunda %{detail} dalına bir commit gönderdi"
+      other: "%{who}, %{where} deposunda %{detail} dalına %{count} commit gönderdi"
+    tag: "%{who}, %{where} deposuna %{detail} etiketini ekledi"
+    issue: "%{who}, %{where} deposunda %{detail} kaydını açtı"
+    review: "%{who}, %{where} deposuna %{detail} incelemesini gönderdi"
+    version: "%{who}, %{where} deposunda %{detail} incelemesinin %{count}. sürümünü gönderdi"
+    landed: "%{who}, %{where} deposunda %{detail} incelemesini birleştirdi"
+    clap: "%{who}, %{where} deposunu alkışladı"
+  clap:
+    verb: Alkışla
+    hint: "En çok %{most} kez alkışlayabilirsin"
+    back: "%{count} alkışını geri al"
+    count:
+      one: "%{count} alkış"
+      other: "%{count} alkış"
+  profile:
+    picture_of: "%{name} fotoğrafı"
+    no_bio: Hesap sayfandan kendini anlat.
+    edit: Profili düzenle
+    since: "%{date} tarihinden beri burada"
+    repositories:
+      one: "%{count} depo"
+      other: "%{count} depo"
+    repositories_title: Depolar
+    nothing: Görünecek depo yok.
+    pinned: Sabitlenenler
+    pin: Sabitle
+    unpin: Kaldır
+    activity: Son hareketler
+    applauded: Alkışladıkları
+    rings: "On iki ayda %{count} hareket, her halka bir ay"
+  account:
+    username: Kullanıcı adı
+    username_hint: Küçük harf, rakam ve kelimeler arasında tek tire kullan.
+    password: Parola
+    known: Hesabın var mı?
+    unknown: Yeni misin?
+    picture: Profil fotoğrafı
+    picture_hint: En çok 2 MB PNG ya da JPEG. Nerede ve neyle çekildiği bilgisi silinir.
+    plain: Çizilmiş yaprağa dön
+    bio: Biyografi
+    save: Profili kaydet
+    tokens: Erişim anahtarları
+    tokens_hint: dal komutu bir anahtarla giriş yapar.
+    used: Son kullanım
+    expires: Bitiş
+    never: hiç
+    revoke: İptal et
+    token_name: Anahtar adı
+    token_days: Gün olarak ömrü, isteğe bağlı
+    token_create: Anahtar oluştur
+    token_copy: Anahtarı şimdi kopyala. Bir daha gösterilmeyecek.
+    token_manage: Anahtarları yönet
+    password_title: Parolayı değiştir
+    password_current: Şimdiki parola
+    password_new: Yeni parola
+    password_changed: Parola değişti.
+  tab:
+    files: Dosyalar
+    commits: Commit'ler
+    refs: Dallar ve etiketler
+    compare: Karşılaştır
+    issues: Kayıtlar
+    reviews: İncelemeler
+    settings: Ayarlar
+  repo:
+    private: Gizli
+    public: Herkese açık
+    name: Depo adı
+    description: Açıklama
+    branch: Varsayılan dal
+    make_private: Gizli depo
+    create: Depoyu oluştur
+    empty: Henüz commit yok
+    files: Dosyalar ve son commit'ler
+    folder: Klasör
+    folder_history: Klasör geçmişi
+    file_history: Dosya geçmişi
+    history_of: "%{name} geçmişi"
+    raw: Ham dosyayı indir
+    no_preview: İkili ya da büyük dosyalar burada gösterilmez.
+    browse: Gözat
+    browse_files: Dosyalara gözat
+    pages: Sayfalar
+    newer: Daha yeni
+    older: Daha eski
+    branches_title: Dallar
+    tags_title: Etiketler
+    default: Varsayılan
+    nothing: Burada henüz bir şey yok.
+    languages: Diller
+    file_count:
+      one: "%{count} dosya"
+      other: "%{count} dosya"
+    branches:
+      one: "%{count} dal"
+      other: "%{count} dal"
+    tags:
+      one: "%{count} etiket"
+      other: "%{count} etiket"
+    commits:
+      one: "%{count} commit"
+      other: "%{count} commit"
+  settings:
+    unlocked: Varsayılan dala zorla göndermeye ve dalın silinmesine izin ver
+    save: Ayarları kaydet
+    members: Katkıcılar
+    access: Erişim
+    member: Katkıcıyı güncelle
+    delete: Depoyu sil
+    delete_text: Depo, kayıtları, incelemeleri ve bütün kopyaları kalıcı olarak silinir. Devam etmek için adını yaz.
+  access:
+    read: Okuma
+    write: Yazma
+    admin: Yönetim
+    remove: Çıkar
+  copy:
+    badge: Geçici kopya
+    make: Kopya aç
+    hint: "Gönderebileceğin kendi kopyan, son göndermeden %{days} gün sonra silinir"
+    of: "Geçici kopya. Aslı:"
+    until: "%{left}, her gönderme süreyi baştan başlatır."
+    propose: Değişiklik öner
+    discard: Kopyayı sil
+    discarded: Kopya silindi.
+    propose_title: "%{name} deposuna değişiklik öner"
+    propose_text: Bu, orada bir inceleme açar. Aynı değişikliği düzeltip yeniden önerirsen incelemeye yeni bir sürüm eklenir.
+    branch: Senin dalın
+    target: Hedef dal
+    send: İncelemeye gönder
+    empty: Henüz önerecek bir şey yok.
+    work: Bu kopyada çalış
+  compare:
+    title: Sürümleri karşılaştır
+    from: Başlangıç
+    to: Bitiş
+  diff:
+    added: eklendi
+    deleted: silindi
+    modified: değişti
+    renamed: taşındı
+    binary: İkili içerik farklı.
+    truncated: Büyük değişiklikler gösterilmedi. Hepsi için dal diff kullan.
+  state:
+    open: açık
+    closed: kapalı
+    landed: birleşti
+  issue:
+    new: Yeni kayıt
+    title: Başlık
+    labels: Etiketler
+    labels_hint: Virgülle ayrılmış etiketler
+    labels_save: Etiketleri güncelle
+    open: Kayıt aç
+    close: Kapat
+    reopen: Yeniden aç
+    discussion: Tartışma
+    comment: Yorum yap
+  review:
+    how: Commit'lerini komut satırından gönder. Düzeltip yeniden gönderince yeni sürüm eklenir.
+    how_copy: Yazma iznin yoksa bu sitede deponun bir kopyasını açıp oradan önerebilirsin.
+    version: Sürüm
+    against: Şununla karşılaştır
+    against_target: "Hedef · gönderildiği andaki %{branch}"
+    show: Farkı göster
+    stack: "Commit dizisi · sürüm %{version}"
+    land: "Sürüm %{version} birleştir"
+    line: satır
+    line_number: Satır numarası
+    path: Dosya yolu
+    on_line: "Sürüm %{version} içinde bir satıra yorum yap"
+    approve: onayladı
+    request_changes: değişiklik istedi
+    stale: eski sürüm
+    give_approve: Onayla
+    give_changes: Değişiklik iste
+  problem:
+    missing: Burada bir şey yok ya da görme iznin yok.
+    forbidden: Bunu yapma iznin yok.
+    broken: Bizim tarafta bir şeyler ters gitti.
+    unavailable: Depoya şu an ulaşılamıyor. Birazdan yeniden dene.
+    sign_in_first: Devam etmek için giriş yap.
+    search: Daha kısa bir şey ara.
+    bio: Biyografi 500 baytı aşmasın.
+    picture: "En çok 2 MB ve kenarı 4096 piksel olan bir PNG ya da JPEG seç."
+    pins: En çok altı depo sabitleyebilirsin.
+    clap_sign_in: Alkışlamak için giriş yap.
+    username: Geçersiz kullanıcı adı.
+    username_taken: Başka bir kullanıcı adı seç.
+    password: Parola 8 ile 72 bayt arasında olmalı.
+    current_password: Şimdiki parolanı kontrol et.
+    register: Kayıt yapılamadı.
+    sign_in: Kullanıcı adı ya da parola yanlış.
+    token: Bir ad ve geçerli bir süre gir.
+    repository: Depo adı ya da açıklaması geçersiz.
+    repository_taken: Bu depo zaten var.
+    branch: Var olan ve adı geçerli bir dal seç.
+    member: Böyle bir kullanıcı eklenemez.
+    access: Geçersiz izin.
+    confirmation: Onaylamak için depo adını yaz.
+    revision: Geçersiz sürüm.
+    path: Burada böyle bir yol yok.
+    issue: Başlığı, açıklamayı ve etiketleri kontrol et.
+    old_version: Daha yeni bir sürüm var. Sayfayı yenile.
+    line: Bu sürümdeki bir dosya ve satır seç.
+    landed: Birleşmiş inceleme değiştirilemez.
+    comment: En çok 20000 baytlık bir yorum yaz.
+    operation: Bilinmeyen işlem.
+    target_gone: Hedef dal silinmiş.
+    conflict: "Çakışan dosyalar: %{files}"
+    copies: "Aynı anda %{count} geçici kopyan olabilir. Önce birini sil."
+    nothing_new: O dalda hedefte olmayan bir şey yok.

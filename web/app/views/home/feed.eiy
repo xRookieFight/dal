@@ -1,0 +1,21 @@
+<% content_for "title" do %><%= t("feed.title") %><% end %>
+<h1 class="unseen"><%= t("feed.title") %></h1>
+<div class="sides">
+<div>
+<% unless reviews.empty? %>
+<section class="waiting"><h2><%= t("feed.reviews") %></h2>
+<ul><% reviews.each do |pair| %><li><a href="<%= pair[0].url + pair[1].link %>"><%= pair[1].title %></a><span><%= pair[0].owner %>/<%= pair[0].name %> #<%= pair[1].number %> · <%= pair[1].author %></span></li><% end %></ul></section>
+<% end %>
+<section><h2><%= t(elsewhere ? "feed.elsewhere" : "feed.activity") %></h2>
+<% if elsewhere %><p class="empty"><%= t(events.empty? ? "feed.quiet" : "feed.follow") %></p><% end %>
+<ol class="events"><% events.each do |pair| %><% event, project = pair %><%= render "_event.eiy" %><% end %></ol></section>
+</div>
+<aside>
+<section><h2><%= t("feed.yours") %> <a class="add" href="/new"><%= t("nav.new") %></a></h2>
+<% if projects.empty? %><p class="empty"><%= t("feed.no_projects") %></p><% end %>
+<ul class="short"><% projects.first(12).each do |item| %><li><a href="<%= item.url %>"><% if item.owner != viewer %><span><%= item.owner %> /</span> <% end %><strong><%= item.name %></strong></a><% if applause_of(totals, item) > 0 %><span class="applause"><%= render "_clap.eiy" %><%= applause_of(totals, item) %></span><% end %></li><% end %></ul>
+<% if projects.size > 12 %><a href="/<%= viewer %>"><%= t("feed.all") %></a><% end %></section>
+<% unless copies.empty? %><section><h2><%= t("feed.copies") %></h2>
+<ul class="short"><% copies.each do |item| %><li><a href="<%= item.url %>"><strong><%= item.name %></strong></a><span><%= remaining(item.expires) %></span></li><% end %></ul></section><% end %>
+</aside>
+</div>

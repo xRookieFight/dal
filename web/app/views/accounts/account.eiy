@@ -1,18 +1,28 @@
-<h1><a href="/<%= viewer_name %>"><%= viewer_name %></a> / Account</h1>
-<h2>Access tokens</h2>
+<% content_for "title" do %><%= t("nav.account") %><% end %>
+<h1><%= t("nav.account") %></h1>
+<h2><%= t("nav.profile") %></h2>
+<form class="portrait" method="post" action="/profile" enctype="multipart/form-data"><%= raw(csrf_field) %>
+<img class="avatar" src="/avatars/<%= user.username %>" alt="" width="112" height="112">
+<div><label><%= t("account.picture") %><input name="avatar" type="file" accept="image/png,image/jpeg"></label>
+<p class="hint"><%= t("account.picture_hint") %></p>
+<label class="check"><input type="checkbox" name="plain" value="1"> <%= t("account.plain") %></label>
+<label><%= t("account.bio") %><textarea name="bio" rows="3" maxlength="500"><%= user.bio %></textarea></label>
+<button><%= t("account.save") %></button></div></form>
+<h2><%= t("account.tokens") %></h2>
+<p class="hint"><%= t("account.tokens_hint") %></p>
 <% keys.each do |key| %>
 <form class="row" method="post" action="/tokens/<%= key.id %>"><%= raw(csrf_field) %>
 <strong><%= key.name %></strong>
-<span>Last used <%= key.used == 0 ? "never" : Time.from_unix(key.used).to_s %></span>
-<span>Expires <%= key.expires == 0 ? "never" : Time.from_unix(key.expires).to_s %></span>
-<button class="danger">Revoke</button></form>
+<span><%= t("account.used") %> <%= key.used == 0 ? t("account.never") : age(key.used) %></span>
+<span><%= t("account.expires") %> <%= key.expires == 0 ? t("account.never") : Time.from_unix(key.expires).to_s("%Y-%m-%d") %></span>
+<button class="danger"><%= t("account.revoke") %></button></form>
 <% end %>
 <form method="post" action="/tokens"><%= raw(csrf_field) %>
-<label>Token name<input name="name" maxlength="80" required></label>
-<label>Lifetime in days, optional<input name="days" type="number" min="1" max="3650"></label>
-<button>Create token</button></form>
-<h2>Change password</h2>
+<label><%= t("account.token_name") %><input name="name" maxlength="80" required></label>
+<label><%= t("account.token_days") %><input name="days" type="number" min="1" max="3650"></label>
+<button><%= t("account.token_create") %></button></form>
+<h2><%= t("account.password_title") %></h2>
 <form method="post"><%= raw(csrf_field) %>
-<label>Current password<input name="current" type="password" autocomplete="current-password" required></label>
-<label>New password<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
-<button>Change password</button></form>
+<label><%= t("account.password_current") %><input name="current" type="password" autocomplete="current-password" required></label>
+<label><%= t("account.password_new") %><input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+<button><%= t("account.password_title") %></button></form>

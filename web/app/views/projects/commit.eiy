@@ -1,4 +1,4 @@
 <%= render "_header.eiy" %>
-<h2><%= commit.title %></h2><p><%= commit.author.name %> · <code><%= id %></code></p>
-<pre class="prose"><%= commit.message %></pre><a href="<%= @project.url %>?rev=<%= id %>">Browse files</a>
+<h2><%= commit.title %></h2><p class="facts"><span><%= commit.author.name %></span><time title="<%= Time.from_unix(commit.committer.time) %>"><%= age(commit.committer.time) %></time><code><%= id %></code></p>
+<% unless commit.body.empty? %><pre class="prose"><%= commit.body %></pre><% end %><p><a href="<%= @project.url %>?rev=<%= id %>"><%= t("repo.browse_files") %></a></p>
 <%= render "_diff.eiy" %>

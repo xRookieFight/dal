@@ -1,8 +1,51 @@
+import std/html::{HTML}
+import dal/engine/diff::{DiffLine, FileDiff}
+import dal/engine/refs::{RefChange}
 import dal/engine/repository::{Repository}
+import dal/engine/wire::{admit}
 
 class ApplicationController < Controller
-  @diffs : Array(FileDiff) = [] of FileDiff
+  @diffs : Array({FileDiff, Array(String), Array(String)}) = [] of {FileDiff, Array(String), Array(String)}
   @truncated : Bool = false
+  @language : String? = nil
+
+  def language : String
+    known = @language
+    return known if known
+    chosen = env.cookies["lang"]? || ""
+    chosen = preferred(env.request.headers["Accept-Language"]? || "") unless LANGUAGES.any? { |pair| pair[0] == chosen }
+    @language = chosen
+    chosen
+  end
+
+  def t(key : String, **vars : **V) : String forall V
+    text = word(language, key)
+    {% for name in V.keys %}
+      text = text.gsub({{ "%{" + name.stringify + "}" }}, vars[{{ name.symbolize }}].to_s)
+    {% end %}
+    text
+  end
+
+  # A text that differs between one and many. Languages without that difference say it twice.
+  def tn(key : String, count : Int, shown : String = count.to_s) : String
+    t(key + (count == 1 ? ".one" : ".other"), count: shown)
+  end
+
+  def age(seconds : Int64) : String
+    diff = Time.utc.to_unix - seconds
+    return t("age.now") if diff >= 0 && diff < 60
+    return t("age.minutes", count: diff // 60) if diff >= 60 && diff < 3600
+    return t("age.hours", count: diff // 3600) if diff >= 3600 && diff < 86400
+    return t("age.yesterday") if diff >= 86400 && diff < 172800
+    return t("age.days", count: diff // 86400) if diff >= 172800 && diff < 604800
+    Time.from_unix(seconds).to_s("%Y-%m-%d")
+  end
+
+  # How long something that ends still has.
+  def remaining(moment : Int64) : String
+    hours = (moment - Time.utc.to_unix) // 3600
+    hours >= 24 ? tn("left.days", hours // 24) : tn("left.hours", hours < 1 ? 1_i64 : hours)
+  end
 
   def differences(repo : Repository, base : String?, tip : String) : Nil | DalError
     before, after = repo.split(base, tip)!
@@ -19,9 +62,43 @@ class ApplicationController < Controller
         next
       end
       budget -= old.bytesize + fresh.bytesize
-      @diffs << diff_texts(change, old, fresh)
+      diff = diff_texts(change, old, fresh)
+      none = [] of String
+      @diffs << {diff, diff.binary ? none : Painter.lines(change.path, old), diff.binary ? none : Painter.lines(change.path, fresh)}
     end
     nil
+  end
+
+  # One line of a diff in color, taken from the painted file so a comment that started further
+  # up is still a comment.
+  def painted(row : DiffLine, old : Array(String), fresh : Array(String)) : String
+    side = row.sign == '-' ? old : fresh
+    side[(row.sign == '-' ? row.old : row.new) - 1]? || HTML.escape(row.text.chomp)
+  end
+
+  # Opens a review for a stack, or adds a version to the one that already has a change of it.
+  def submit(repo : Repository, item : Project, viewer : String, target : String, base : String?, tip : String?, pack : String, source : Int64)
+    return DalError.new("target moved, fetch first") unless base && tip && target.starts_with?("heads/") && repo.refs.table![target]? == base
+    admit(repo, pack, [tip])!
+    stack = repo.log([tip], [base], 1001)!
+    return DalError.new("send between 1 and 1000 commits") if stack.empty? || stack.size > 1000
+    changes = stack.map { |entry| entry.commit.change }
+    match = nil.as(Ticket?)
+    Ticket.where(project_id: item.id, author: viewer, target: target, state: "open").all!.each do |candidate|
+      if Revision.ticket_id(candidate.id).all!.any? { |rev| rev.changes.split(' ').any? { |id| changes.includes?(id) } }
+        match = candidate
+        break
+      end
+    end
+    title = stack.first.commit.title
+    return DalError.new("commit title too long") if title.bytesize > 500
+    ticket = match || Ticket.create(project_id: item.id, number: item.next_number!, author: viewer, title: title, target: target, state: "open", source: source)!
+    version = Revision.ticket_id(ticket.id).count! + 1_i64
+    ref = "reviews/#{ticket.number}/#{version}"
+    repo.refs.update([RefChange.new(ref, nil, tip)], viewer, "review #{ticket.number}")!
+    Revision.create(ticket_id: ticket.id, version: version, base: base, tip: tip, changes: changes.join(" "))!
+    Event.note(item, viewer, version == 1 ? "review" : "version", "##{ticket.number}", version, ticket.title, ticket.link)!
+    ticket
   end
 
   def encode(value : String) : String
@@ -31,18 +108,84 @@ class ApplicationController < Controller
   authentication_helpers User
   @project : Project = Project.new
   @level : Int32 = 0
+  @clapped : Int64 = 0_i64
+  @applause : Int64 = 0_i64
+  @fans : Int32 = 0
+
+  # What a copy was copied from.
+  @origin : Project? = nil
+
+  # authenticate_user! with its message in the visitor's language.
+  def account_needed
+    refused = authenticate_user
+    flash("alert", t("problem.sign_in_first")) if refused && env.request.method == "GET"
+    refused
+  end
 
   def load_project
     @project = Project.where(owner: params[:owner], name: params[:name]).first!
     @level = @project.level(viewer_name)!
     return NotFound.new("Project") if @level == 0
+    @origin = @project.parent!
+    Clap.where(project_id: @project.id).all!.each do |clap|
+      @applause += clap.amount
+      @fans += 1
+      @clapped = clap.amount if clap.username == viewer_name
+    end
     env.response.headers["Cache-Control"] = "private, no-store"
+    nil
+  end
+
+  # Applause and talk belong to the repository a copy came from.
+  def refuse_copy
+    return NotFound.new("Project") if @project.copy?
     nil
   end
 
   def viewer_name : String
     user = current_user
     user ? user.username : ""
+  end
+
+  # Leaves out what the viewer may not see, which can change after an event was noted.
+  def visible(events : Array(Event), limit : Int32) : Array({Event, Project}) | DBError
+    projects = {} of Int64 => Project?
+    found = [] of {Event, Project}
+    events.each do |event|
+      break if found.size == limit
+      unless projects.has_key?(event.project_id)
+        item = Project.find?(event.project_id)!
+        projects[event.project_id] = item && item.level(viewer_name)! > 0 ? item : nil
+      end
+      if item = projects[event.project_id]
+        found << {event, item}
+      end
+    end
+    found
+  end
+
+  # The sentence for an event as HTML. The places in it are filled last, so a language can put
+  # them in any order.
+  def told(event : Event, project : Project) : String
+    key = "event." + event.kind
+    key += event.amount == 1 ? ".one" : ".other" if event.kind == "push"
+    detail = "<b>" + HTML.escape(event.detail) + "</b>"
+    detail = "<a href=\"" + HTML.escape(project.url + event.target) + "\">" + detail + "</a>" unless event.target.empty?
+    HTML.escape(t(key, count: event.amount))
+      .gsub("%{who}", "<a href=\"/#{event.username}\">#{event.username}</a>")
+      .gsub("%{where}", "<a href=\"#{project.url}\">#{project.owner}/#{project.name}</a>")
+      .gsub("%{detail}", detail)
+  end
+
+  def applause_of(totals : Hash(Int64, Int64), project : Project) : Int64
+    totals[project.id]? || 0_i64
+  end
+
+  # Where the language links lead back to.
+  def here : String
+    return "/" unless env.request.method == "GET"
+    query = env.request.query_string
+    encode(env.request.path + (query.empty? ? "" : "?" + query))
   end
 
   def problem(reason : String, code : Int32 = 422)

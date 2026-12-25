@@ -1,4 +1,10 @@
 {
+  "claps": [
+    {"name": "id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "project_id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "username", "sql": "TEXT", "type": "String"},
+    {"name": "amount", "sql": "INTEGER", "type": "Int64"}
+  ],
   "credentials": [
     {"name": "id", "sql": "INTEGER", "type": "Int64"},
     {"name": "username", "sql": "TEXT", "type": "String"},
@@ -6,6 +12,28 @@
     {"name": "digest", "sql": "TEXT", "type": "String"},
     {"name": "expires", "sql": "INTEGER", "type": "Int64"},
     {"name": "used", "sql": "INTEGER", "type": "Int64"}
+  ],
+  "events": [
+    {"name": "id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "project_id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "username", "sql": "TEXT", "type": "String"},
+    {"name": "kind", "sql": "TEXT", "type": "String"},
+    {"name": "detail", "sql": "TEXT", "type": "String"},
+    {"name": "amount", "sql": "INTEGER", "type": "Int64"},
+    {"name": "title", "sql": "TEXT", "type": "String"},
+    {"name": "target", "sql": "TEXT", "type": "String"},
+    {"name": "at", "sql": "INTEGER", "type": "Int64"}
+  ],
+  "kurt_attachments": [
+    {"name": "id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "record_type", "sql": "TEXT", "type": "String"},
+    {"name": "record_id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "name", "sql": "TEXT", "type": "String"},
+    {"name": "key", "sql": "TEXT", "type": "String"},
+    {"name": "filename", "sql": "TEXT", "type": "String"},
+    {"name": "content_type", "sql": "TEXT", "type": "String"},
+    {"name": "byte_size", "sql": "INTEGER", "type": "Int64"},
+    {"name": "created_at", "sql": "INTEGER", "type": "Int64"}
   ],
   "memberships": [
     {"name": "id", "sql": "INTEGER", "type": "Int64"},
@@ -24,13 +52,20 @@
     {"name": "body", "sql": "TEXT", "type": "String"},
     {"name": "created_at", "sql": "DATETIME", "type": "Time"}
   ],
+  "pins": [
+    {"name": "id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "username", "sql": "TEXT", "type": "String"},
+    {"name": "project_id", "sql": "INTEGER", "type": "Int64"}
+  ],
   "projects": [
     {"name": "id", "sql": "INTEGER", "type": "Int64"},
     {"name": "owner", "sql": "TEXT", "type": "String"},
     {"name": "name", "sql": "TEXT", "type": "String"},
     {"name": "description", "sql": "TEXT", "type": "String"},
     {"name": "hidden", "sql": "BOOLEAN", "type": "Bool"},
-    {"name": "unlocked", "sql": "BOOLEAN", "type": "Bool"}
+    {"name": "unlocked", "sql": "BOOLEAN", "type": "Bool"},
+    {"name": "parent_id", "sql": "INTEGER", "type": "Int64"},
+    {"name": "expires", "sql": "INTEGER", "type": "Int64"}
   ],
   "revisions": [
     {"name": "id", "sql": "INTEGER", "type": "Int64"},
@@ -49,13 +84,15 @@
     {"name": "body", "sql": "TEXT", "type": "String"},
     {"name": "labels", "sql": "TEXT", "type": "String"},
     {"name": "target", "sql": "TEXT", "type": "String"},
-    {"name": "state", "sql": "TEXT", "type": "String", "default": "\"open\""}
+    {"name": "state", "sql": "TEXT", "type": "String", "default": "\"open\""},
+    {"name": "source", "sql": "INTEGER", "type": "Int64"}
   ],
   "users": [
     {"name": "id", "sql": "INTEGER", "type": "Int64"},
     {"name": "username", "sql": "TEXT", "type": "String"},
     {"name": "encrypted_password", "sql": "TEXT", "type": "String"},
     {"name": "created_at", "sql": "DATETIME", "type": "Time"},
-    {"name": "updated_at", "sql": "DATETIME", "type": "Time"}
+    {"name": "updated_at", "sql": "DATETIME", "type": "Time"},
+    {"name": "bio", "sql": "TEXT", "type": "String"}
   ]
 }

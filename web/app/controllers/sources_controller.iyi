@@ -1,15 +1,20 @@
+import std/mutex::{Mutex}
 import std/uri::{URI}
 import dal/engine/bytes::{binary?}
 import dal/engine/diff::{FileDiff, compare_files, diff_texts}
 import dal/engine/objects::{Entry}
 import dal/engine/repository::{LogEntry}
 
+# What languages_of has found, by folder. A mutex only lets go of what tasks may share, so each
+# answer is kept as text.
+COUNTED = Mutex.new { {} of String => String }
+
 class SourcesController < ApplicationController
   before_action :load_project
 
   def browse
     repo = Repository.open(@project.path)
-    return problem("Repository unavailable.", 503) if repo.is_a?(DalError)
+    return problem(t("problem.unavailable"), 503) if repo.is_a?(DalError)
     defer repo.close
     result = display(repo)
     return problem(result.message, 404) if result.is_a?(DalError)
@@ -20,11 +25,11 @@ class SourcesController < ApplicationController
     table = repo.refs.table!
     section = env.request.path.split('/')[3]? || ""
     revision = params[:rev]
-    return problem("Invalid revision.") if revision.bytesize > 300
+    return problem(t("problem.revision")) if revision.bytesize > 300
     return render "projects/refs" if section == "refs"
     if section == "compare"
       if !params[:from].empty? && !params[:to].empty?
-        return problem("Invalid revision.") if params[:from].bytesize > 300 || params[:to].bytesize > 300
+        return problem(t("problem.revision")) if params[:from].bytesize > 300 || params[:to].bytesize > 300
         differences(repo, repo.resolve(params[:from])!, repo.resolve(params[:to])!)!
       end
       return render "projects/compare"
@@ -35,7 +40,7 @@ class SourcesController < ApplicationController
     id = repo.resolve(revision.empty? ? "@" : revision)!
     commit = repo.objects.commit(id)!
     path = params[:path]
-    return problem("Path too long.") if path.bytesize > 4096
+    return problem(t("problem.path"), 404) if path.bytesize > 4096
     if section == "commits"
       page = (params[:page].to_i? || 1).clamp(1, 100000)
       skip = (page - 1) * 30
@@ -48,7 +53,7 @@ class SourcesController < ApplicationController
     end
     folder = commit.folder
     unless path.empty?
-      entry = repo.lookup(folder, path)! || return DalError.new("Path not found")
+      entry = repo.lookup(folder, path)! || return problem(t("problem.path"), 404)
       unless entry.folder?
         data = repo.objects.file(entry.id)!
         if section == "raw"
@@ -72,11 +77,40 @@ class SourcesController < ApplicationController
     entries.each do |file|
       if !file.folder? && ["readme.md", "readme", "readme.txt"].includes?(file.name.downcase)
         data = repo.objects.file(file.id)!
-        readme = data if readable?(data)
+        break unless readable?(data)
+        written = file.name.downcase == "readme.md"
+        readme = written ? Markdown.new("#{@project.url}?rev=#{id}&path=", path).html(data) : "<pre class=prose>" + HTML.escape(data) + "</pre>"
         break
       end
     end
+    languages = path.empty? ? languages_of(repo, folder)! : [] of {String, String, Int32}
     render "projects/show"
+  end
+
+  # The languages in a folder with their colors and how many files each has, most first. A folder
+  # never changes under the same id, so one answer is good forever.
+  def languages_of(repo : Repository, folder : String) : Array({String, String, Int32}) | DalError
+    known = COUNTED.get { |all| all[folder]? }
+    if known.is_a?(String)
+      return known.split('\n').reject(&.empty?).map do |row|
+        cells = row.split('\t')
+        {cells[0], cells[1], cells[2].to_i}
+      end
+    end
+    colors = {} of String => String
+    counts = {} of String => Int32
+    repo.files(folder)!.each_key do |name|
+      language = Language.of(name) || next
+      colors[language.name] = language.color
+      counts[language.name] = (counts[language.name]? || 0) + 1
+    end
+    found = counts.map { |name, count| {name, colors[name], count} }.sorted_by { |one| -one[2] }.first(8)
+    text = found.map { |one| "#{one[0]}\t#{one[1]}\t#{one[2]}\n" }.join
+    COUNTED.lock do |all|
+      all.clear if all.size >= 500
+      all[folder] = text
+    end
+    found
   end
 
   def last_changes(repo : Repository, current : LogEntry, path : String, folder : String, entries : Array(Entry)) : Hash(String, LogEntry) | DalError
@@ -131,16 +165,6 @@ class SourcesController < ApplicationController
       file = prior
     end
     history
-  end
-
-  def age(seconds : Int64) : String
-    diff = Time.utc.to_unix - seconds
-    return "just now" if diff >= 0 && diff < 60
-    return "#{diff // 60} min ago" if diff >= 60 && diff < 3600
-    return "#{diff // 3600} hr ago" if diff >= 3600 && diff < 86400
-    return "yesterday" if diff >= 86400 && diff < 172800
-    return "#{diff // 86400} days ago" if diff >= 172800 && diff < 604800
-    Time.from_unix(seconds).to_s("%Y-%m-%d")
   end
 
   def readable?(data : String) : Bool

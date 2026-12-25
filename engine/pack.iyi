@@ -159,6 +159,32 @@ def read_inner(reader : Reader) : Inner | DalError
   Inner.new(kind, base, reader.bytes(reader.varint!)!)
 end
 
+# An object that is loaded but not put together yet, which any core can do.
+pub struct Closed
+  # Its stored form, or the opened block it is in.
+  getter body : String
+  # Where in the block, below zero for a stored form.
+  getter start : Int32
+
+  def initialize(@body : String, @start : Int32 = -1)
+  end
+
+  def open : RawObject | DalError
+    return read_stored(Reader.new(@body)) if @start < 0
+    deltas = [] of String
+    inner = read_inner(Reader.new(@body, @start))!
+    while inner.base >= 0
+      deltas << inner.body
+      inner = read_inner(Reader.new(@body, inner.base))!
+    end
+    text = inner.body
+    while delta = deltas.pop?
+      text = apply_delta(text, delta, MAX_OBJECT)!
+    end
+    RawObject.new(inner.kind, text)
+  end
+end
+
 pub struct Loose
   getter id : String
   getter kind : Int32
@@ -302,8 +328,9 @@ pub def pack_name(data : String, placed : Array(Placed)) : String
 end
 
 # Unpacks everything in an incoming pack to learn and check the ids it holds. A section needs
-# nothing outside itself, so every core takes its own.
-pub def scan_pack(data : String, max_objects : Int64) : Array(Placed) | DalError
+# nothing outside itself, so every core takes its own. The first blocks it opened are left in
+# bodies, by where they start.
+pub def scan_pack(data : String, max_objects : Int64, bodies : Hash(Int64, String)) : Array(Placed) | DalError
   stop = data.bytesize - SEAL
   return DalError.new("not a pack") unless stop > MAGIC.bytesize && data[0, 8] == MAGIC
   return DalError.new("pack checksum mismatch") unless sealed?(data)
@@ -319,7 +346,7 @@ pub def scan_pack(data : String, max_objects : Int64) : Array(Placed) | DalError
     head = read_head(reader)!
     reader.skip(head.count)!
     if load + head.size > MAX_HELD
-      check(data, batch, placed, max_objects)!
+      check(data, batch, placed, max_objects, bodies)!
       batch.clear
       load = 0_i64
     end
@@ -327,17 +354,20 @@ pub def scan_pack(data : String, max_objects : Int64) : Array(Placed) | DalError
     load += head.size
   end
   return DalError.new("trailing data in pack") unless reader.at == stop
-  check(data, batch, placed, max_objects)!
+  check(data, batch, placed, max_objects, bodies)!
   seen = Set(String).new
   placed.each { |one| return DalError.new("object appears twice in pack") unless seen.add(one.id) }
   placed
 end
 
-def check(data : String, sections : Array(Int32), placed : Array(Placed), max_objects : Int64) : Nil | DalError
-  sections.map_parallel { |at| check_section(data, at) }.each do |found|
+def check(data : String, sections : Array(Int32), placed : Array(Placed), max_objects : Int64, bodies : Hash(Int64, String)) : Nil | DalError
+  held = bodies.sum { |_, body| body.bytesize }
+  sections.map_parallel(1) { |at| check_section(data, at) }.each_with_index do |found, i|
     return found if found.is_a?(DalError)
-    placed.concat(found)
+    placed.concat(found.placed)
     return DalError.new("pack has too many objects") if placed.size.to_i64 > max_objects
+    held += found.body.bytesize
+    bodies[sections[i].to_i64] = found.body if held <= MAX_CACHED && !found.body.empty?
   end
   nil
 end
@@ -352,15 +382,30 @@ pub struct Opened
   end
 end
 
-def check_section(data : String, at : Int32) : Array(Placed) | DalError
-  open_section(data, at)!.map { |one| Placed.new(one.id, one.place, one.data.bytesize) }
+struct Checked
+  getter placed : Array(Placed)
+  # Empty unless the section is a block.
+  getter body : String
+
+  def initialize(@placed : Array(Placed), @body : String)
+  end
+end
+
+def check_section(data : String, at : Int32) : Checked | DalError
+  reader = Reader.new(data, at)
+  head = read_head(reader)!
+  body = read_body(reader, head)!
+  Checked.new(opened(head, body, at)!.map { |one| Placed.new(one.id, one.place, one.data.bytesize) }, head.block? ? body : "")
 end
 
 # Every object of a section, with the id worked out from its contents.
 pub def open_section(data : String, at : Int32) : Array(Opened) | DalError
   reader = Reader.new(data, at)
   head = read_head(reader)!
-  body = read_body(reader, head)!
+  opened(head, read_body(reader, head)!, at)
+end
+
+def opened(head : Head, body : String, at : Int32) : Array(Opened) | DalError
   return [Opened.new(object_id(head.kind, body), place_of(at), head.kind, body)] unless head.block?
   found = [] of Opened
   objects = {} of Int32 => RawObject
@@ -522,6 +567,14 @@ pub class Pack
     body
   end
 
+  # Keeps blocks that someone has opened already, as many as fit.
+  def hold(bodies : Hash(Int64, String)) : Nil
+    bodies.each do |at, body|
+      break if @held + body.bytesize > MAX_CACHED
+      hold(at, body)
+    end
+  end
+
   private def hold(at : Int64, body : String) : Nil
     if @held + body.bytesize > MAX_CACHED
       @blocks.clear
@@ -553,21 +606,9 @@ pub class Pack
     closed.map_parallel(1) { |raw| open_block(raw) }.each_with_index { |body, i| hold(from[i], body) if body.is_a?(String) }
   end
 
-  def read(place : Int64) : RawObject | DalError
+  def closed(place : Int64) : Closed | DalError
     at = section_of(place)
     start = (place & 16777215_i64).to_i32 - 1
-    return read_stored(Reader.new(section(at)!)) if start < 0
-    body = block(at)!
-    deltas = [] of String
-    inner = read_inner(Reader.new(body, start))!
-    while inner.base >= 0
-      deltas << inner.body
-      inner = read_inner(Reader.new(body, inner.base))!
-    end
-    text = inner.body
-    while delta = deltas.pop?
-      text = apply_delta(text, delta, MAX_OBJECT)!
-    end
-    RawObject.new(inner.kind, text)
+    Closed.new(start < 0 ? section(at)! : block(at)!, start)
   end
 end

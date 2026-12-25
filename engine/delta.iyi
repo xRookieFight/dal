@@ -11,23 +11,49 @@ pub def apply_delta(base : String, delta : String, limit : Int64) : String | Dal
   return DalError.new("delta base has the wrong size") unless reader.varint! == base.bytesize.to_i64
   size = reader.varint!
   return DalError.new("object is larger than the limit") if size > limit
-  output = String::Builder.new(size.to_i32)
-  written = 0_i64
-  until reader.done?
-    op = reader.varint!
-    count = op >> 1
-    written += count
-    return DalError.new("delta is longer than it says") if written > size || count == 0
-    if op & 1_i64 == 1_i64
-      offset = reader.varint!
-      return DalError.new("delta copies past its base") if offset + count > base.bytesize.to_i64
-      output << base[offset.to_i32, count.to_i32]
-    else
-      output << reader.bytes(count)!
-    end
+  problem = ""
+  output = String.new(size.to_i32) do |target|
+    problem = copy_parts(target, size, base, delta, reader.at)
   end
-  return DalError.new("delta is shorter than it says") unless written == size
-  output.to_s
+  problem.empty? ? output : DalError.new(problem)
+end
+
+# Fills all of target, or answers what is wrong.
+def copy_parts(target : Pointer(UInt8), size : Int64, base : String, delta : String, at : Int32) : String
+  source = delta.to_unsafe
+  written = 0_i64
+  while at < delta.bytesize
+    op, at = number(source, at, delta.bytesize)
+    return "damaged delta" if op < 0
+    count = op >> 1
+    return "delta is longer than it says" if count == 0 || count > size - written
+    if op & 1_i64 == 1_i64
+      offset, at = number(source, at, delta.bytesize)
+      return "damaged delta" if offset < 0
+      return "delta copies past its base" if offset + count > base.bytesize.to_i64
+      (target + written).copy_from(base.to_unsafe + offset, count.to_i32)
+    else
+      return "damaged delta" if count > delta.bytesize - at
+      (target + written).copy_from(source + at, count.to_i32)
+      at += count.to_i32
+    end
+    written += count
+  end
+  written == size ? "" : "delta is shorter than it says"
+end
+
+# A varint and where it ends, below zero if it is cut off or too long.
+def number(source : Pointer(UInt8), at : Int32, stop : Int32) : {Int64, Int32}
+  value = 0_i64
+  shift = 0
+  while at < stop && shift <= 49
+    b = source[at].to_i64
+    at += 1
+    value |= (b & 127_i64) << shift
+    return {value, at} if b < 128_i64
+    shift += 7
+  end
+  {-1_i64, at}
 end
 
 def block_hash(at : Pointer(UInt8)) : UInt32

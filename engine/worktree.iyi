@@ -11,8 +11,8 @@ import engine/disk::{Eye, look, replace_file, unsettled_since}
 import engine/errors::{DalError}
 import engine/ignore::{IgnoreRules}
 import engine/merge::{merge_commits, merge_files}
-import engine/objects::{Entry, FILE, object_id, safe_name?}
-import engine/pack::{MAX_OBJECT, SEAL, sealed, sealed?, store_form}
+import engine/objects::{Entry, FILE, kind_name, object_id, safe_name?}
+import engine/pack::{Closed, MAX_OBJECT, SEAL, sealed, sealed?, store_form}
 import engine/refs::{RefChange, RefTable}
 import engine/repository::{Repository}
 
@@ -58,22 +58,24 @@ end
 
 struct Output
   getter path : String
-  getter data : String
+  getter closed : Closed
   getter type : Int32
   # Whether something is there that has to be swapped out in one step.
   getter over : Bool
 
-  def initialize(@path : String, @data : String, @type : Int32, @over : Bool)
+  def initialize(@path : String, @closed : Closed, @type : Int32, @over : Bool)
   end
 end
 
-def write_out(root : String, one : Output, suffix : String) : Seen
+def write_out(root : String, one : Output, suffix : String) : Seen | DalError
+  object = one.closed.open!
+  return DalError.new("#{one.path} is a #{kind_name(object.kind)}, not a file") unless object.kind == FILE
   full = "#{root}/#{one.path}"
   target = one.over ? full + suffix : full
   if one.type == 3
-    File.symlink(one.data, target)
+    File.symlink(object.data, target)
   else
-    File.write(target, one.data)
+    File.write(target, object.data)
     File.chmod(target, 0o755) if one.type == 2
   end
   File.rename(target, full) if one.over
@@ -636,9 +638,10 @@ pub class Worktree
 
   # Fails if one of the files that have to change holds work that is in neither state.
   private def unblocked(changed : Array(String), now : Hash(String, Entry), from : Hash(String, Entry), to : Hash(String, Entry)) : Nil | DalError
+    absent = {} of String => Bool
     blocked = changed.select do |path|
       here = now[path]?
-      if here.nil? && (text = read(path))
+      if here.nil? && !nowhere?(path, absent) && (text = read(path))
         # an ignored file is not in the scan but would still be overwritten
         info = look(@root + "/" + path)
         here = Entry.new(info ? info.type : 1, "", object_id(FILE, text))
@@ -648,13 +651,23 @@ pub class Worktree
     blocked.empty? ? nil : DalError.new("these files have changes that would be lost: #{blocked.sorted.join(", ")}")
   end
 
+  # Whether a folder the path goes through is not there, which settles it for all that is inside.
+  private def nowhere?(path : String, absent : Hash(String, Bool)) : Bool
+    folder = path[0, path.rindex("/") || 0]
+    return false if folder.empty?
+    known = absent[folder]?
+    return known unless known.nil?
+    absent[folder] = nowhere?(folder, absent) || look(@root + "/" + folder).nil?
+  end
+
   # Fails while nothing has been touched yet if something else is where a file has to go.
   private def make_room(changed : Array(String), to : Hash(String, Entry)) : Nil | DalError
     gone = Set(String).new
     changed.each { |path| gone.add(path) unless to.has_key?(path) }
     parents = Set(String).new
+    absent = {} of String => Bool
     changed.each do |path|
-      next if gone.includes?(path)
+      next if gone.includes?(path) || nowhere?(path, absent)
       at = path.index("/")
       while at
         parent = path[0, at]
@@ -748,18 +761,19 @@ pub class Worktree
     true
   end
 
-  # Makes the folders a file goes into. Those in the set are known to be there.
-  private def make_folders(path : String, ready : Set(String)) : Nil | DalError
+  # Makes the folders a file goes into and answers whether the last one is new. Those already in
+  # ready are known to be there.
+  private def make_folders(path : String, ready : Hash(String, Bool)) : Bool | DalError
     folder = path[0, path.rindex("/") || 0]
-    return nil if folder.empty? || ready.includes?(folder)
-    make_folders(folder, ready)!
-    full = @root + "/" + folder
-    info = look(full)
+    return false if folder.empty?
+    known = ready[folder]?
+    return known unless known.nil?
+    info = make_folders(folder, ready)! ? nil : look(@root + "/" + folder)
     # writing through a link would land outside the working tree
     return DalError.new("#{path} is behind a file or a link") if info && info.type != 0
-    Dir.mkdir_p(full) unless info
-    ready.add(folder)
-    nil
+    Dir.mkdir_p(@root + "/" + folder) unless info
+    ready[folder] = info.nil?
+    info.nil?
   end
 
   # Writes files on every core and answers how they look now.
@@ -767,7 +781,7 @@ pub class Worktree
     made = [] of Seen
     root = @root
     suffix = ".dal-" + Random::Secure.hex(6)
-    ready = Set(String).new
+    ready = {} of String => Bool
     from = 0
     while from < paths.size
       batch = [] of Output
@@ -779,17 +793,18 @@ pub class Worktree
       while from < paths.size && from < until_next && load < 67108864_i64
         path = paths[from]
         from += 1
-        make_folders(path, ready)!
-        info = look(root + "/" + path)
+        # nothing can be in the way inside a new folder
+        info = make_folders(path, ready)! ? nil : look(root + "/" + path)
         if info && info.type == 0
           clear(root + "/" + path)
           info = nil
         end
-        data = @repo.objects.file(files[path].id)!
-        load += data.bytesize
-        batch << Output.new(path, data, files[path].type, !info.nil?)
+        closed = @repo.objects.closed(files[path].id)!
+        # an opened block is shared by the files in it
+        load += closed.body.bytesize if closed.start < 0
+        batch << Output.new(path, closed, files[path].type, !info.nil?)
       end
-      made.concat(batch.map_parallel { |one| write_out(root, one, suffix) })
+      batch.map_parallel { |one| write_out(root, one, suffix) }.each { |seen| made << seen! }
     end
     # whoever changes one of these from now on gives it a later time than this
     ended = unsettled_since

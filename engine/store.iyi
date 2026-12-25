@@ -11,7 +11,7 @@ import engine/disk::{replace_file, share_file}
 import engine/errors::{DalError}
 import engine/journal::{Journal}
 import engine/objects::{Commit, Entry, RawObject, COMMIT, FILE, FOLDER, kind_name, object_id, parse_folder}
-import engine/pack::{Loose, Pack, Placed, SEAL, index_of, open_section, pack_name, pack_of, place_of, read_stored, scan_pack, section_of, store_form, tighten}
+import engine/pack::{Closed, Loose, Pack, Placed, SEAL, index_of, open_section, pack_name, pack_of, place_of, scan_pack, section_of, store_form, tighten}
 
 # A batch at least this large becomes a pack instead of going into the journal.
 LARGE = 4194304
@@ -92,19 +92,24 @@ pub class ObjectStore
     recent.has?(raw) || packs.any? { |pack| !pack.find(raw).nil? }
   end
 
-  private def look(id : String) : RawObject? | DalError
+  private def look(id : String) : Closed? | DalError
     raw = from_hex(id)
     packs.each do |pack|
       if place = pack.find(raw)
-        return pack.read(place)
+        return pack.closed(place)
       end
     end
     pending = @pending
     form = (pending ? pending[raw]? : nil) || recent.read(raw)!
-    form ? read_stored(Reader.new(form)) : nil
+    form ? Closed.new(form) : nil
   end
 
   def read(id : String) : RawObject | DalError
+    closed(id)!.open
+  end
+
+  # An object still to be put together, for a caller who has that done on another core.
+  def closed(id : String) : Closed | DalError
     return DalError.new("not an object id: #{id}") unless id?(id)
     if found = look(id)!
       return found
@@ -252,7 +257,8 @@ pub class ObjectStore
 
   # Checks an incoming pack, keeps it and answers the ids it brought.
   def receive(data : String, max_objects : Int64 = 5000000_i64) : Array(String) | DalError
-    placed = scan_pack(data, max_objects)!
+    bodies = {} of Int64 => String
+    placed = scan_pack(data, max_objects, bodies)!
     if data.bytesize < LARGE && placed.sum { |one| one.size.to_i64 } < MOST
       forms = {} of String => String
       placed.map { |one| section_of(one.place) }.uniq.each do |at|
@@ -260,7 +266,9 @@ pub class ObjectStore
       end
       recent.append(forms) unless forms.empty?
     else
-      keep(data, placed)
+      kept = keep(data, placed)
+      # whoever fetched this is about to read it
+      packs.each { |pack| pack.hold(bodies) if pack.path == kept }
     end
     placed.map(&.id)
   end
@@ -314,7 +322,7 @@ pub class ObjectStore
     old = packs.map(&.path)
     data = pack(ids)!
     # packing checks nothing it read, so the new pack is checked before the old ones go
-    current = keep(data, scan_pack(data, ids.size.to_i64)!)
+    current = keep(data, scan_pack(data, ids.size.to_i64, {} of Int64 => String)!)
     old.each do |path|
       next if path == current
       File.delete(path[0, path.bytesize - 5] + ".index")

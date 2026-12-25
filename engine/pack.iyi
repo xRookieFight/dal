@@ -2,13 +2,14 @@ module engine/pack
 
 import std/text
 import std/file::{File}
-import std/digest::{SHA256, XXH64}
+import std/digest::{SHA256}
 import std/list::{List}
 import std/parallel
 import std/zstd::{Zstd, ZstdReader, ZstdError}
 import engine/bytes::{Reader, fixed, from_hex, read_fixed, to_hex, varint, write_varint}
 import engine/delta::{DeltaIndex, apply_delta}
 import engine/disk::{Mapped}
+import engine/digest::{checksum}
 import engine/errors::{DalError}
 import engine/objects::{RawObject, object_id}
 import engine/squeeze::{expand_squeezed, squeeze}
@@ -284,18 +285,13 @@ pub def tighten(objects : List(Loose)) : Array(String)
   sections
 end
 
-def seal(body : String) : String
-  sum = XXH64.checksum(body)
-  fixed(sum.unsafe_shr(32).to_i64, 4) + fixed((sum & 4294967295_u64).to_i64, 4)
-end
-
 pub def sealed(body : String) : String
-  body + seal(body)
+  body + checksum(body, body.bytesize)
 end
 
 pub def sealed?(data : String) : Bool
   stop = data.bytesize - SEAL
-  stop >= 0 && seal(data[0, stop]) == data[stop, SEAL]
+  stop >= 0 && checksum(data, stop) == data[stop, SEAL]
 end
 
 pub def pack_of(sections : Array(String)) : String

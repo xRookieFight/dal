@@ -114,8 +114,9 @@ pub class Eye
     {% end %}
   end
 
-  # The names in the folder, sorted. Some disks list a file elsewhere once it was replaced.
-  def names : Array(String)
+  # The names in the folder, sorted and each after the prefix. Some disks list a file elsewhere once
+  # it was replaced.
+  def paths(prefix : String) : Array(String)
     {% if flag?(:linux) %}
       found = [] of String
       # small enough to come from the thread's own memory and not from the system
@@ -133,20 +134,27 @@ pub class Eye
             size += 1
           end
           next if record[19] == 46_u8 && (size == 1 || size == 2 && record[20] == 46_u8)
-          found << String.new(size) { |target| target.copy_from(record + 19, size) }
+          found << String.new(prefix.bytesize + size) do |target|
+            target.copy_from(prefix.to_unsafe, prefix.bytesize)
+            (target + prefix.bytesize).copy_from(record + 19, size)
+          end
         end
       end
       found.sorted
     {% else %}
-      Dir.children(@path).sorted
+      Dir.children(@path).sorted.map { |name| prefix + name }
     {% end %}
   end
 
-  def look(name : String) : Look?
+  # The name may come at the end of a path.
+  def look(name : String, from : Int32 = 0) : Look?
+    {% unless flag?(:linux) %}
+      name = name[from, name.bytesize - from] if from > 0
+    {% end %}
     {% if flag?(:linux) %}
       return nil if name.includes?("\0")
       # 256 is do not follow links, 0x283 asks for type, mode, size and time
-      if Disk.statx(@folder, name.to_unsafe, 256, 643_u32, @buffer) != 0
+      if Disk.statx(@folder, name.to_unsafe + from, 256, 643_u32, @buffer) != 0
         # 2 and 20 say that nothing is there
         return [2, 20].includes?(Disk.errno.value) ? nil : Look.new(-2, 0_i64, 0_i64)
       end

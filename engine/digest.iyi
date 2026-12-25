@@ -1,8 +1,8 @@
 @[Unsafe("runs the SHA instructions of the processor on raw pointers, only whole blocks that lie inside the text are given to them")]
-module engine/hash
+module engine/digest
 
 import std/text
-import std/digest::{SHA256}
+import std/digest::{SHA256, XXH64}
 import engine/bytes::{to_hex}
 
 BLOCK = 64
@@ -194,6 +194,15 @@ BLOCK = 64
     to_hex(raw)
   end
 {% end %}
+
+# XXH64 of the first count bytes, big endian.
+pub def checksum(data : String, count : Int32) : String
+  raise "a checksum past the end" if count < 0 || count > data.bytesize
+  hash = XXH64.new
+  hash.update(data.to_unsafe, count)
+  sum = hash.digest
+  String.new(8) { |target| 8.times { |i| target[i] = (sum.unsafe_shr(56 - i * 8) & 255_u64).to_u8 } }
+end
 
 # SHA-256 of a short head, of less than 64 bytes, and the data after it.
 pub def sha256(head : String, data : String) : String

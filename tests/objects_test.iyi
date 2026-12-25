@@ -9,8 +9,8 @@ import std/random::{Random}
 import std/zstd::{Zstd}
 import engine/bytes::{from_hex, varint}
 import engine/delta::{DeltaIndex, apply_delta}
+import engine/digest::{sha256}
 import engine/errors::{DalError}
-import engine/hash::{sha256}
 import engine/objects::{Commit, Entry, Person, FILE, FOLDER, COMMIT, encode_folder, object_id, parse_folder, safe_name?}
 import engine/pack::{MAX_OBJECT, sealed}
 import engine/store::{ObjectStore}

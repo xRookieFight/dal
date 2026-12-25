@@ -1,9 +1,9 @@
 module engine/objects
 
 import std/text
-import std/digest::{SHA256}
 import engine/bytes::{Reader, from_hex, to_hex, varint, write_text, write_varint}
 import engine/errors::{DalError}
+import engine/hash::{sha256}
 
 pub FILE   = 1
 pub FOLDER = 2
@@ -31,7 +31,7 @@ pub def object_id(kind : Int32, data : String) : String
     io.write_byte(kind.to_u8)
     write_varint(io, data.bytesize.to_i64)
   end
-  SHA256.new.update(head).update(data).hexfinal
+  sha256(head, data)
 end
 
 pub struct Entry

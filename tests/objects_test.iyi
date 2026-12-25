@@ -10,11 +10,14 @@ import std/zstd::{Zstd}
 import engine/bytes::{from_hex, varint}
 import engine/delta::{DeltaIndex, apply_delta}
 import engine/errors::{DalError}
+import engine/hash::{sha256}
 import engine/objects::{Commit, Entry, Person, FILE, FOLDER, COMMIT, encode_folder, object_id, parse_folder, safe_name?}
 import engine/pack::{MAX_OBJECT, sealed}
 import engine/store::{ObjectStore}
 
 raise "id" unless object_id(FILE, "abc") == SHA256.hexdigest("\u0001\u0003abc")
+noise = String.build { |io| 400.times { |i| io.write_byte((i * 151 % 256).to_u8) } }
+401.times { |i| [0, 2, 11].each { |k| raise "hash of #{k} and #{i}" unless sha256("h" * k, noise[0, i]) == SHA256.hexdigest("h" * k + noise[0, i]) } }
 
 root = Dir.tempdir + "/dal-objects-" + Random::Secure.hex(8)
 store = ObjectStore.new(root)

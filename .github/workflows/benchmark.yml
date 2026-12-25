@@ -1,0 +1,22 @@
+name: Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds of each measurement
+        default: "15"
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    name: Compare with Git
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          bash scripts/bootstrap.sh "$RUNNER_TEMP/iyi"
+          "$RUNNER_TEMP/iyi/bin/iyi" build --release cmd/dal.iyi -o dal
+      - env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: python3 benchmarks/run.py --rounds "$ROUNDS" | tee "$RUNNER_TEMP/result.txt"
+      - run: sed -n '/^git version/,$p' "$RUNNER_TEMP/result.txt" >> "$GITHUB_STEP_SUMMARY"

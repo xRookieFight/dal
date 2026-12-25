@@ -62,8 +62,11 @@ end
 # A folder can come from anyone, so a name that would leave the working tree or land in .dal is refused.
 pub def safe_name?(name : String) : Bool
   return false if name.empty? || name == "." || name == ".." || name.bytesize > 255
-  return false if name.includes?("/") || name.includes?("\\") || name.includes?("\0")
-  return true unless name.starts_with?(".")
+  name.bytesize.times do |i|
+    b = name.byte_at(i)
+    return false if b == 47_u8 || b == 92_u8 || b == 0_u8
+  end
+  return true unless name.byte_at(0) == 46_u8
   # Windows drops trailing dots and spaces and reads a colon as a stream name
   folded = name.downcase.partition(":")[0].rstrip(". ")
   folded != ".dal"

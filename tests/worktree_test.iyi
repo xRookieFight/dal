@@ -8,7 +8,7 @@ import std/process::{Process}
 import std/random::{Random}
 import engine/errors::{DalError}
 import engine/ignore::{IgnoreRules, wildcard?}
-import engine/objects::{Entry}
+import engine/objects::{Entry, safe_name?}
 import engine/refs::{RefChange}
 import engine/repository::{Repository}
 import engine/worktree::{Worktree}
@@ -111,6 +111,39 @@ tree.undo.or_panic
 raise "undo pick" unless get.call("extra").nil? && repo.resolve("@").or_panic == side
 tree.undo.or_panic
 raise "undo switch" unless repo.refs.table.or_panic.branch == "main" && get.call("c.txt").nil?
+
+# back and forth between commits that add, delete, change and replace files with folders
+repo.refs.update([RefChange.new("heads/there", nil, repo.resolve("main").or_panic)], "t", "branch there").or_panic
+tree.switch("heads/there", "switch there").or_panic
+Dir.mkdir_p(root + "/swap/in")
+put.call("swap/in/f", "f\n")
+put.call("0", "0\n")
+put.call("a.txt", "there\n")
+File.delete(root + "/b.txt")
+File.chmod(root + "/src/deep/run", 0o644)
+tree.commit("there").or_panic
+tree.switch("heads/main", "switch main").or_panic
+put.call("swap", "a file\n")
+tree.commit("here").or_panic
+3.times do
+  Worktree.of(repo).or_panic.switch("heads/there", "switch there").or_panic
+  raise "went there" unless get.call("a.txt") == "there\n" && get.call("swap/in/f") == "f\n" && get.call("b.txt").nil? && get.call("0") == "0\n"
+  2.times { raise "clean there" unless fresh.call.empty? }
+  Worktree.of(repo).or_panic.switch("heads/main", "switch main").or_panic
+  raise "came back" unless get.call("a.txt") != "there\n" && get.call("swap") == "a file\n" && get.call("b.txt") == "b\n" && get.call("0").nil?
+  2.times { raise "clean here" unless fresh.call.empty? }
+end
+Worktree.of(repo).or_panic.switch("heads/there", "switch there").or_panic
+put.call("a.txt", "THERE\n")
+raise "changed after a switch" unless fresh.call == ["modified a.txt"]
+raise "lost after a switch" unless Worktree.of(repo).or_panic.switch("heads/main", "switch main").is_a?(DalError) && get.call("a.txt") == "THERE\n"
+put.call("a.txt", "there\n")
+put.call("swap/new", "mine\n")
+raise "lost a new file" unless Worktree.of(repo).or_panic.switch("heads/main", "switch main").is_a?(DalError) && get.call("swap/new") == "mine\n"
+File.delete(root + "/swap/new")
+Worktree.of(repo).or_panic.switch("heads/main", "switch main").or_panic
+tree = Worktree.of(repo).or_panic
+raise "names" unless safe_name?(".dalignore") && ["", ".", "..", "a/b", "a\\b", "a\0b", ".dal", ".DAL", ".dal. ", ".dal:x"].none? { |name| safe_name?(name) }
 
 # an operation written just before a crash never happened
 before = repo.refs.operations.size

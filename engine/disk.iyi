@@ -18,6 +18,8 @@ lib Disk
     {% if flag?(:linux) %}
       fun open(path : UInt8*, flags : Int32) : Int32
       fun close(fd : Int32) : Int32
+      fun getdents64(fd : Int32, records : UInt8*, size : UInt64) : Int64
+      fun clock_gettime(clock : Int32, now : Int64*) : Int32
       fun errno = __errno_location : Int32*
       fun statx(folder : Int32, name : UInt8*, flags : Int32, mask : UInt32, buffer : UInt8*) : Int32
     {% end %}
@@ -80,6 +82,11 @@ pub def unsettled_since : Int64
   now = Time.utc
   {% if flag?(:win32) %}
     now.to_unix * 1000000000_i64
+  {% elsif flag?(:linux) %}
+    # 5 is the clock that file times come from, and it moves a few milliseconds at a time
+    clock = Pointer(Int64).malloc(2_u64)
+    return now.to_unix * 1000000000_i64 if Disk.clock_gettime(5, clock) != 0
+    clock[0] * 1000000000_i64 + clock[1]
   {% else %}
     # the clock behind file times moves a few milliseconds at a time
     now.to_unix * 1000000000_i64 + now.nanosecond - 20000000_i64
@@ -104,6 +111,34 @@ pub class Eye
       @folder >= 0
     {% else %}
       Dir.exists?(@path)
+    {% end %}
+  end
+
+  # The names in the folder, sorted. Some disks list a file elsewhere once it was replaced.
+  def names : Array(String)
+    {% if flag?(:linux) %}
+      found = [] of String
+      # small enough to come from the thread's own memory and not from the system
+      records = Pointer(UInt8).malloc(8192_u64)
+      loop do
+        count = Disk.getdents64(@folder, records, 8192_u64)
+        raise "cannot list #{@path}" if count < 0
+        break if count == 0
+        at = 0_i64
+        while at < count
+          record = records + at
+          at += record[16].to_i64 + (record[17].to_i64 << 8)
+          size = 0
+          while record[19 + size] != 0_u8
+            size += 1
+          end
+          next if record[19] == 46_u8 && (size == 1 || size == 2 && record[20] == 46_u8)
+          found << String.new(size) { |target| target.copy_from(record + 19, size) }
+        end
+      end
+      found.sorted
+    {% else %}
+      Dir.children(@path).sorted
     {% end %}
   end
 

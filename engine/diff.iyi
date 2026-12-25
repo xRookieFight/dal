@@ -215,6 +215,7 @@ end
 
 pub def compare_files(old : Hash(String, Entry), new : Hash(String, Entry)) : Array(FileChange)
   found = [] of FileChange
+  return found if old.object_id == new.object_id
   added = [] of String
   new.each do |path, entry|
     before = old[path]?

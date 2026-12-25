@@ -134,6 +134,16 @@ pub class Reader
     bytes(varint!)
   end
 
+  # Goes past a text and answers whether it is the given one, without a copy of it.
+  def text?(expected : String) : Bool | DalError
+    count = varint!
+    from = @at
+    skip(count)!
+    return false unless count == expected.bytesize
+    expected.bytesize.times { |i| return false unless @data.byte_at(from + i) == expected.byte_at(i) }
+    true
+  end
+
   def id : String | DalError
     to_hex(bytes(32_i64)!)
   end

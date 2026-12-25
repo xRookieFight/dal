@@ -35,8 +35,10 @@ struct Seen
   getter type : Int32
   getter size : Int64
   getter time : Int64
+  # Whether the name can be stored.
+  getter safe : Bool
 
-  def initialize(@path : String, @type : Int32, @size : Int64, @time : Int64)
+  def initialize(@path : String, @type : Int32, @size : Int64, @time : Int64, @safe : Bool = true)
   end
 end
 
@@ -45,9 +47,9 @@ def look_into(root : String, folder : String) : Array(Seen)
   eye = Eye.new(full)
   return [Seen.new(folder, -2, 0_i64, 0_i64)] unless eye.open?
   found = [] of Seen
-  Dir.children(full).each do |name|
+  eye.names.each do |name|
     if info = eye.look(name)
-      found << Seen.new(folder + name, info.type, info.size, info.time)
+      found << Seen.new(folder + name, info.type, info.size, info.time, safe_name?(name))
     end
   end
   eye.close
@@ -213,16 +215,34 @@ pub class Worktree
   # touched. No means only that it takes a closer look.
   private def unchanged?(list : Array(Seen)) : Bool | DalError
     reader = Reader.new(@listed)
+    # files with no size in the list, and the ids they should have
+    doubted = [] of {Seen, String}
     list.each do |seen|
       return false if reader.done?
       type = reader.byte!
       size = reader.varint! - 1
       time = reader.varint! &* 1000000000_i64
       time = time &+ reader.varint!
-      reader.skip(32_i64)!
-      return false unless type == seen.type && size == seen.size && time == seen.time && reader.text! == seen.path
+      return false unless type == seen.type && time == seen.time && (size == seen.size || size == -1)
+      if size == -1
+        doubted << {seen, reader.id!}
+      else
+        reader.skip(32_i64)!
+      end
+      return false unless reader.text?(seen.path)!
     end
-    reader.done?
+    return false unless reader.done?
+    return true if doubted.empty?
+    started = unsettled_since
+    ids = digest(doubted.map { |pair| {pair[0].path, pair[0].type} }, false)!
+    fresh = {} of String => Cached
+    doubted.each_with_index do |pair, i|
+      return false unless ids[i] == pair[1]
+      fresh[pair[0].path] = remembered(pair[0], ids[i], started)
+    end
+    relist({} of String => Entry, fresh)!
+    keep
+    true
   end
 
   private def entries : Hash(String, Entry)
@@ -236,28 +256,61 @@ pub class Worktree
     items = cache
     paths = @order.map(&.path).select { |path| items.has_key?(path) }
     paths = items.keys if paths.size != items.size
-    listed = String.build do |io|
-      paths.each do |path|
-        item = items[path]
-        io.write_byte(item.type.to_u8)
-        write_varint(io, item.size + 1)
-        time = item.time < 0 ? 0_i64 : item.time
-        write_varint(io, time // 1000000000)
-        write_varint(io, time % 1000000000)
-        io << from_hex(item.id)
-        write_text(io, path)
-      end
+    @listed = String.build do |io|
+      paths.each { |path| write_row(io, path, items[path]) }
     end
+    keep
+  end
+
+  private def write_row(io : String::Builder, path : String, item : Cached) : Nil
+    io.write_byte(item.type.to_u8)
+    write_varint(io, item.size + 1)
+    time = item.time < 0 ? 0_i64 : item.time
+    write_varint(io, time // 1000000000)
+    write_varint(io, time % 1000000000)
+    io << from_hex(item.id)
+    write_text(io, path)
+  end
+
+  private def keep : Nil
     text = String.build do |io|
       write_text(io, STATE_FORM)
       write_text(io, @settled)
       write_text(io, @clean)
-      io << listed
+      io << @listed
     end
-    @listed = listed
     # losing it costs a slower status, so it does not wait for the disk
     replace_file(@repo.path + "/state", sealed(text), sync: false)
     @dirty = false
+  end
+
+  # Changes some rows of the list and copies the others as they are. New files come last, and the
+  # next status puts them in their place.
+  private def relist(gone : Hash(String, Entry), fresh : Hash(String, Cached)) : Nil | DalError
+    reader = Reader.new(@listed)
+    from = 0
+    copied = 0
+    left = fresh.dup
+    @listed = String.build do |io|
+      until reader.done?
+        reader.byte!
+        3.times { reader.varint! }
+        reader.skip(32_i64)!
+        path = reader.text!
+        stop = @listed.bytesize - reader.left
+        item = left.delete(path)
+        if item || gone.has_key?(path)
+          io << @listed[copied, from - copied]
+          write_row(io, path, item) if item
+          copied = stop
+        end
+        from = stop
+      end
+      io << @listed[copied, from - copied]
+      left.each { |path, item| write_row(io, path, item) }
+    end
+    @cache = nil
+    nil
   end
 
   # Notes that the files here are now exactly those of a folder, and of a commit if there is one.
@@ -296,9 +349,8 @@ pub class Worktree
 
   # A size of -1 matches no file. It stands for one touched in the second it was read, which may
   # change again within that second and look the same.
-  private def remember(path : String, size : Int64, time : Int64, type : Int32, id : String, started : Int64) : Nil
-    cache[path] = Cached.new(time >= started ? -1_i64 : size, time, type, id)
-    unsettle
+  private def remembered(seen : Seen, id : String, started : Int64) : Cached
+    Cached.new(seen.time >= started ? -1_i64 : seen.size, seen.time, seen.type, id)
   end
 
   # Contents of a file as they would be stored, following no links.
@@ -322,6 +374,11 @@ pub class Worktree
   def files(tracked : Hash(String, Entry), store : Bool = false) : Hash(String, Entry) | DalError
     started = unsettled_since
     list = walk(tracked)!
+    known = @known
+    if known && known[1].object_id == tracked.object_id && known[0] == @settled && !@dirty && unchanged?(list)!
+      @order = list
+      return tracked
+    end
     entries_of(list, store, started)
   end
 
@@ -341,7 +398,8 @@ pub class Worktree
     end
     digest(stale.map { |seen| {seen.path, seen.type} }, store)!.each_with_index do |id, i|
       seen = stale[i]
-      remember(seen.path, seen.size, seen.time, seen.type, id, started)
+      cache[seen.path] = remembered(seen, id, started)
+      unsettle
       found[seen.path] = Entry.new(seen.type, "", id)
     end
     if cache.size > found.size
@@ -389,9 +447,7 @@ pub class Worktree
           end
           # passing it over would look like it was deleted
           return DalError.new("cannot read #{root}/#{path}") if seen.type == -2
-          unless safe_name?(path[folder.bytesize, path.bytesize - folder.bytesize])
-            return DalError.new("this name cannot be stored: #{path}")
-          end
+          return DalError.new("this name cannot be stored: #{path}") unless seen.safe
           if seen.type == 0
             below << path + "/"
           else
@@ -562,18 +618,7 @@ pub class Worktree
     now = files(from)!
     changed = compare_files(from, to).flat_map { |change| [change.path, change.from] }.uniq
     changed = (compare_files(now, to).flat_map { |change| [change.path, change.from] } + changed).uniq if force
-    unless force
-      blocked = changed.select do |path|
-        here = now[path]?
-        if here.nil? && (text = read(path))
-          # an ignored file is not in the scan but would still be overwritten
-          info = look(@root + "/" + path)
-          here = Entry.new(info ? info.type : 1, "", object_id(FILE, text))
-        end
-        !(same?(here, from[path]?) || same?(here, to[path]?))
-      end
-      return DalError.new("these files have changes that would be lost: #{blocked.sorted.join(", ")}") unless blocked.empty?
-    end
+    unblocked(changed, now, from, to)! unless force
     make_room(changed, to)!
     @repo.objects.need(changed.compact_map { |path| to[path]? }.map(&.id))!
     clean = force || compare_files(now, from).empty?
@@ -583,10 +628,24 @@ pub class Worktree
       remove(path)
       cache.delete(path)
     end
-    write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }.sorted, to)!
+    write(changed.select { |path| to.has_key?(path) && !same?(now[path]?, to[path]?) }.sorted, to)!.each { |path, item| cache[path] = item }
     settle(@repo.objects.commit(commit)!.folder, to, commit) if clean && commit
     save
     nil
+  end
+
+  # Fails if one of the files that have to change holds work that is in neither state.
+  private def unblocked(changed : Array(String), now : Hash(String, Entry), from : Hash(String, Entry), to : Hash(String, Entry)) : Nil | DalError
+    blocked = changed.select do |path|
+      here = now[path]?
+      if here.nil? && (text = read(path))
+        # an ignored file is not in the scan but would still be overwritten
+        info = look(@root + "/" + path)
+        here = Entry.new(info ? info.type : 1, "", object_id(FILE, text))
+      end
+      !(same?(here, from[path]?) || same?(here, to[path]?))
+    end
+    blocked.empty? ? nil : DalError.new("these files have changes that would be lost: #{blocked.sorted.join(", ")}")
   end
 
   # Fails while nothing has been touched yet if something else is where a file has to go.
@@ -635,7 +694,30 @@ pub class Worktree
 
   # Turns the files of one commit into those of another and leaves unrelated changes alone.
   def move_files(from : String?, to : String?) : Nil | DalError
+    if from && to && !@dirty && !@settled.empty? && @repo.objects.commit(from)!.folder == @settled
+      list = walk(nil)!
+      return step(to) if unchanged?(list)!
+    end
     replace(at(from)!, at(to)!, to)
+  end
+
+  # Goes from the settled folder, which is known to be here untouched, to a commit. The work is as
+  # large as what the two differ in.
+  private def step(commit : String) : Nil | DalError
+    folder = @repo.objects.commit(commit)!.folder
+    from, to = @repo.split_folders(@settled, folder)!
+    changed = (from.keys + to.keys).uniq
+    unblocked(changed, from, from, to)!
+    make_room(changed, to)!
+    @repo.objects.need(to.values.map(&.id))!
+    from.each_key { |path| remove(path) unless to.has_key?(path) }
+    fresh = write(to.keys.sorted, to)!
+    relist(from, fresh)!
+    @known = nil
+    @settled = folder
+    @clean = commit
+    keep
+    nil
   end
 
   private def same?(a : Entry?, b : Entry?) : Bool
@@ -666,12 +748,26 @@ pub class Worktree
     true
   end
 
-  # Writes files on every core, after making sure on one that each has a plain folder to go to.
-  private def write(paths : Array(String), files : Hash(String, Entry)) : Nil | DalError
-    started = unsettled_since
+  # Makes the folders a file goes into. Those in the set are known to be there.
+  private def make_folders(path : String, ready : Set(String)) : Nil | DalError
+    folder = path[0, path.rindex("/") || 0]
+    return nil if folder.empty? || ready.includes?(folder)
+    make_folders(folder, ready)!
+    full = @root + "/" + folder
+    info = look(full)
+    # writing through a link would land outside the working tree
+    return DalError.new("#{path} is behind a file or a link") if info && info.type != 0
+    Dir.mkdir_p(full) unless info
+    ready.add(folder)
+    nil
+  end
+
+  # Writes files on every core and answers how they look now.
+  private def write(paths : Array(String), files : Hash(String, Entry)) : Hash(String, Cached) | DalError
+    made = [] of Seen
     root = @root
     suffix = ".dal-" + Random::Secure.hex(6)
-    folders = Set(String).new
+    ready = Set(String).new
     from = 0
     while from < paths.size
       batch = [] of Output
@@ -683,11 +779,7 @@ pub class Worktree
       while from < paths.size && from < until_next && load < 67108864_i64
         path = paths[from]
         from += 1
-        folder = path[0, path.rindex("/") || 0]
-        if folders.add(folder)
-          return DalError.new("#{path} is behind a file or a link") unless plain_parents?(path)
-          Dir.mkdir_p(File.dirname(root + "/" + path))
-        end
+        make_folders(path, ready)!
         info = look(root + "/" + path)
         if info && info.type == 0
           clear(root + "/" + path)
@@ -697,11 +789,13 @@ pub class Worktree
         load += data.bytesize
         batch << Output.new(path, data, files[path].type, !info.nil?)
       end
-      batch.map_parallel { |one| write_out(root, one, suffix) }.each do |seen|
-        remember(seen.path, seen.size, seen.time, seen.type, files[seen.path].id, started)
-      end
+      made.concat(batch.map_parallel { |one| write_out(root, one, suffix) })
     end
-    nil
+    # whoever changes one of these from now on gives it a later time than this
+    ended = unsettled_since
+    written = {} of String => Cached
+    made.each { |seen| written[seen.path] = remembered(seen, files[seen.path].id, ended) }
+    written
   end
 
   def switch(head : String, what : String) : Nil | DalError

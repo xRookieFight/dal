@@ -37,6 +37,10 @@ Instead of opening a pull request bound to a remote branch name, `dal review [BR
 
 When reviewers ask for edits, amend your commit locally and run `dal review` again. Because the change id stays the same, the server can attach the new commits as a new version of the existing review under `reviews/`.
 
+## Temporary copies
+
+On the web host nobody keeps a fork. Someone without write access opens a temporary copy, pushes a branch to it and proposes that branch as a review of the original. The copy shares its packs with the original, so making one takes no time and hardly any space. It is deleted when the review lands, or 14 days after the last push.
+
 ## Journal and packed blocks
 
 New objects do not go straight into a full pack. On commit, Dal compresses each new object with a lightweight byte compressor (`squeeze`) and appends all new objects to `.dal/recent`, followed by 48 byte rows in `.dal/recent.index`. One commit takes two file appends regardless of how many files changed.

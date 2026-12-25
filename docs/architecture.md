@@ -9,12 +9,13 @@ Dal is split into a core engine under `engine/`, a command line client in `cmd/d
 * `engine/errors.iyi`: defines `DalError`, the error type returned by every fallible engine function (`T | DalError`).
 * `engine/bytes.iyi`: varints, big endian fixed width integers, hex conversion, binary detection and a bounds checked `Reader`.
 * `engine/squeeze.iyi`: fast byte oriented LZ compressor (`squeeze`, `expand_squeezed`) used for journal objects.
+* `engine/digest.iyi`: SHA-256 for object ids, with the SHA instructions of x86_64 processors that have them, and the XXH64 checksum of sealed files.
 * `engine/delta.iyi`: block hash `DeltaIndex` and `apply_delta` for intra-block deltas in packs.
 * `engine/objects.iyi`: `FILE`, `FOLDER` and `COMMIT` ids, folder entry sorting and validation (`safe_name?`, `safe_path?`), `Person` and `Commit` codecs.
 * `engine/disk.iyi`: platform file sync (`fsync` / `FlushFileBuffers`), atomic `replace_file`, `append_file`, `Mapped` memory mapped reads and fast directory `Eye` (`statx` on Linux, `File.info?` elsewhere).
 * `engine/pack.iyi`: `DALPACK1` pack and `DALINDX1` index creation, XXH64 sealing, parallel `scan_pack`, `tighten` block packing, cached block reads and parallel block warming.
 * `engine/journal.iyi`: append only `recent` data file and 48 byte row `recent.index`, protected by `recent.lock`.
-* `engine/store.iyi`: `ObjectStore` combining the journal, packs, in-memory commit cache, batched writes (`batch`), block reuse when repacking (`copy_blocks`), on-demand partial clone source (`need`) and `repack`.
+* `engine/store.iyi`: `ObjectStore` combining the journal, packs, in-memory commit cache, batched writes (`batch`), block reuse when repacking (`copy_blocks`), on-demand partial clone source (`need`), `share` for a copy of a whole repository that uses the same pack files, and `repack`.
 
 ### Repository and metadata
 
@@ -44,6 +45,14 @@ Dal uses advisory file locks and atomic renames so concurrent commands do not co
 * `.dal/recent.lock`: held exclusively during `Journal#append` while writing data to `recent` and then index rows to `recent.index`.
 * `replace_file`: writes to a random sibling file, flushes, fsyncs (unless `sync: false` for the rebuildable `.dal/state` cache) and renames into place.
 
+## Working tree state
+
+`.dal/state` lists every file with its size, change time and id, in the order a walk finds them, along with the folder and commit they are known to match. A status walks the tree and compares it with the list row by row. When nothing differs it is done without reading a folder object.
+
+* Times are the change time (`ctime`) where the platform has it, which a program cannot set back.
+* A file touched within the current tick of the clock behind file times could change again and look the same. Its size is written as unknown, and the next command hashes it.
+* A switch from a matching state reads only the folders in which the two commits differ, and rewrites only their rows of the list.
+
 ## Data flow
 
 ### Commit
@@ -59,7 +68,7 @@ Dal uses advisory file locks and atomic renames so concurrent commands do not co
 
 1. `remote.clone` queries `GET /dal/refs`, initializes the target repository, writes `remote.origin` and (unless `--full`) `partial = origin` to `.dal/config`, and calls `connect`.
 2. `fetch` sends `POST /dal/fetch` with `files tip` (for partial clones) and receives a `DALPACK1` pack into `ObjectStore#receive`.
-3. `Worktree#move_files` warms blocks in parallel and writes tip files across cores.
+3. `Worktree#move_files` uses the blocks `receive` has already opened, opens the others in parallel, and puts files together and writes them across cores.
 4. Later, when `diff`, `show`, `merge`, `switch`, `restore` or `ObjectStore#read` needs a file id not present locally, `ObjectStore#need` invokes the `source` callback, fetching all missing ids in one `POST /dal/objects` request and storing the returned pack locally.
 
 ### Push and review

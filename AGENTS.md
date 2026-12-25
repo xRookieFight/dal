@@ -39,7 +39,7 @@ iyi fmt --check engine cmd tests version.iyi
 ## İyi notes for this codebase
 
 * Expected failures return `T | DalError`. Inside a function returning `DalError`, propagate errors with postfix `!`. Reserve `or_panic` for tests.
-* Modules that use raw pointers or C interop (`engine/bytes.iyi`, `engine/delta.iyi`, `engine/disk.iyi`, `engine/squeeze.iyi`) require a module level `@[Unsafe("...")]` annotation. Bounds check every length, offset and distance before touching raw pointers.
+* Modules that use raw pointers or C interop (`engine/bytes.iyi`, `engine/delta.iyi`, `engine/digest.iyi`, `engine/disk.iyi`, `engine/squeeze.iyi`) require a module level `@[Unsafe("...")]` annotation. Bounds check every length, offset and distance before touching raw pointers.
 * Binary and format code works in bytes (`bytesize`, `byte_at`, `byte_index`, byte slices), never character indices.
 * `File.expand_path` without a base directory trusts `PWD`, which can be stale when a caller starts `dal` in another directory. Always pass `Dir.current`.
 * Closures passed to `map_parallel` must only capture shareable values and must not mutate shared state.

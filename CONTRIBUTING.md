@@ -12,6 +12,15 @@ make check
 make release
 ```
 
+The web host also needs Kurt 0.6.0 and SQLite. `scripts/kurt.sh` builds the pinned Kurt into the same directory.
+
+```sh
+bash scripts/kurt.sh "$HOME/.local"
+cd web
+kurt db:migrate
+kurt test
+```
+
 ## Pull requests
 
 Create a short branch such as `feat/review` or `fix/pack-index`. Keep each commit focused with a single imperative sentence case title, no prefix, no body and no trailing period.

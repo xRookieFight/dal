@@ -87,7 +87,7 @@ Header rules:
 
 Server processing (`answer_push` in `engine/wire.iyi`):
 
-1. Rejects empty change lists.
+1. Rejects empty change lists, and changes to the branch that is checked out if the repository has a working tree.
 2. If the pack is non-empty, checks and stores it (`receive`), then verifies that all objects reachable from the new tip commits exist and are valid, stopping at commits already pointed to by existing refs (`admit`).
 3. For each updated `heads/*` ref with both `old` and `new`, requires `old` to be an ancestor of `new` unless `option force yes` was sent.
 4. If the repository currently has no `heads/*` refs, sets `head` to the first created branch.
@@ -102,7 +102,7 @@ The client builds a `PushRequest` body with the exact format of `POST /dal/push`
 * No options.
 * After `\n\n`, a `DALPACK1` pack with all objects reachable from `<tip>` that the server does not already have.
 
-The server handles review storage (typically under `reviews/`) and returns a `200 OK` text response, which `dal review` prints after stripping surrounding whitespace.
+The server handles review storage (typically under `reviews/`) and returns a `200 OK` text response, which `dal review` prints after stripping surrounding whitespace. The web host answers 403 for a temporary copy, whose branches are proposed on its page.
 
 ## Local remotes
 

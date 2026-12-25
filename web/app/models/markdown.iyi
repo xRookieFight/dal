@@ -1,0 +1,197 @@
+import std/html::{HTML}
+import std/uri::{URI}
+
+# The part of Markdown a README needs, as HTML. Everything from the text is escaped, HTML in it is
+# shown and not used, and a link leads to the web or into the repository.
+class Markdown
+  @out = String::Builder.new
+  @words = [] of String
+  @list = ""
+
+  # Links into the repository start with the given address and end with the encoded path, which the
+  # text gives as seen from its folder.
+  def initialize(@files : String, @folder : String)
+  end
+
+  def html(text : String) : String
+    lines = text.gsub("\r\n", "\n").split('\n')
+    at = 0
+    while at < lines.size
+      line = lines[at]
+      start = line.strip
+      at += 1
+      if start.starts_with?("```")
+        code = [] of String
+        while at < lines.size && !lines[at].strip.starts_with?("```")
+          code << lines[at]
+          at += 1
+        end
+        at += 1
+        close
+        @out << "<pre class=plain>" << Painter.lines("code." + ending(start[3, start.bytesize - 3].strip), code.join("\n")).join("\n") << "</pre>\n"
+      elsif start.empty?
+        paragraph
+        close if at < lines.size && !item?(lines[at].strip) && !lines[at].starts_with?(" ")
+      elsif level = heading(start)
+        close
+        # the page has its own first two levels
+        size = level + 2 > 6 ? 6 : level + 2
+        @out << "<h" << size << ">" << inline(start[level, start.bytesize - level].strip) << "</h" << size << ">\n"
+      elsif start == "---" || start == "***" || start == "___"
+        close
+        @out << "<hr>\n"
+      elsif start.starts_with?("|")
+        close
+        rows = [start]
+        while at < lines.size && lines[at].strip.starts_with?("|")
+          rows << lines[at].strip
+          at += 1
+        end
+        table(rows)
+      elsif start.starts_with?(">")
+        close
+        quote = [start[1, start.bytesize - 1].strip]
+        while at < lines.size && lines[at].strip.starts_with?(">")
+          part = lines[at].strip
+          quote << part[1, part.bytesize - 1].strip
+          at += 1
+        end
+        @out << "<blockquote>" << inline(quote.join(" ")) << "</blockquote>\n"
+      elsif item?(start) && (@words.empty? || !@list.empty?)
+        paragraph
+        kind = start.byte_at(0) >= 48_u8 && start.byte_at(0) <= 57_u8 ? "ol" : "ul"
+        if @list != kind
+          close
+          @out << "<" << kind << ">\n"
+          @list = kind
+        end
+        @words << start.partition(" ")[2].strip
+      else
+        @words << start
+      end
+    end
+    close
+    @out.to_s
+  end
+
+  private def ending(language : String) : String
+    case language.downcase
+    when "shell", "console" then "sh"
+    when "python"           then "py"
+    when "javascript"       then "js"
+    when "typescript"       then "ts"
+    when "rust"             then "rs"
+    when "ruby"             then "rb"
+    when "crystal"          then "cr"
+    when "kotlin"           then "kt"
+    when "csharp"           then "cs"
+    when "c++"              then "cpp"
+    else                         language.empty? ? "txt" : language
+    end
+  end
+
+  private def heading(line : String) : Int32?
+    level = 0
+    while level < line.bytesize && line.byte_at(level) == 35_u8
+      level += 1
+    end
+    level > 0 && level <= 6 && level < line.bytesize && line.byte_at(level) == 32_u8 ? level : nil
+  end
+
+  private def item?(line : String) : Bool
+    return true if line.starts_with?("- ") || line.starts_with?("* ") || line.starts_with?("+ ")
+    at = 0
+    while at < line.bytesize && line.byte_at(at) >= 48_u8 && line.byte_at(at) <= 57_u8
+      at += 1
+    end
+    at > 0 && at < 10 && at + 1 < line.bytesize && line.byte_at(at) == 46_u8 && line.byte_at(at + 1) == 32_u8
+  end
+
+  # Writes the collected lines, as an item while a list is open.
+  private def paragraph : Nil
+    return if @words.empty?
+    tag = @list.empty? ? "p" : "li"
+    @out << "<" << tag << ">" << inline(@words.join(" ")) << "</" << tag << ">\n"
+    @words = [] of String
+  end
+
+  private def close : Nil
+    paragraph
+    @out << "</" << @list << ">\n" unless @list.empty?
+    @list = ""
+  end
+
+  private def table(rows : Array(String)) : Nil
+    @out << "<table>\n"
+    rows.each_with_index do |row, i|
+      cells = row.strip('|').split('|')
+      next if i == 1 && cells.all? { |cell| cell.includes?("-") && cell.strip.strip(':').strip('-').empty? }
+      @out << "<tr>"
+      cells.each { |cell| @out << (i == 0 ? "<th>" : "<td>") << inline(cell.strip) << (i == 0 ? "</th>" : "</td>") }
+      @out << "</tr>\n"
+    end
+    @out << "</table>\n"
+  end
+
+  private def inline(text : String) : String
+    io = String::Builder.new
+    at = 0
+    plain = 0
+    while at < text.bytesize
+      byte = text.byte_at(at)
+      made = nil.as(String?)
+      stop = at
+      if byte == 96_u8
+        if last = text.byte_index("`", at + 1)
+          made = "<code>" + HTML.escape(text[at + 1, last - at - 1]) + "</code>"
+          stop = last + 1
+        end
+      elsif byte == 42_u8 && at + 2 < text.bytesize && text.byte_at(at + 1) == 42_u8
+        if last = text.byte_index("**", at + 2)
+          if last > at + 2
+            made = "<strong>" + inline(text[at + 2, last - at - 2]) + "</strong>"
+            stop = last + 2
+          end
+        end
+      elsif byte == 91_u8 || (byte == 33_u8 && at + 1 < text.bytesize && text.byte_at(at + 1) == 91_u8)
+        from = byte == 91_u8 ? at + 1 : at + 2
+        if middle = text.byte_index("](", from)
+          if last = text.byte_index(")", middle)
+            words = text[from, middle - from]
+            goal = address(text[middle + 2, last - middle - 2].partition(" ")[0])
+            # a picture inside a link closes its own bracket first, so it stays as it was written
+            unless words.includes?("[")
+              made = goal ? "<a href=\"" + HTML.escape(goal) + "\">" + inline(words) + "</a>" : inline(words)
+              stop = last + 1
+            end
+          end
+        end
+      end
+      if made
+        io << HTML.escape(text[plain, at - plain]) << made
+        at = stop
+        plain = stop
+      else
+        at += 1
+      end
+    end
+    io << HTML.escape(text[plain, text.bytesize - plain])
+    io.to_s
+  end
+
+  # Nil for what a page must not link to, such as javascript:.
+  private def address(goal : String) : String?
+    return goal if goal.starts_with?("https://") || goal.starts_with?("http://")
+    return nil if goal.empty? || goal.includes?(":") || goal.starts_with?("#") || goal.starts_with?("//")
+    parts = goal.starts_with?("/") ? [] of String : @folder.split('/')
+    goal.partition("#")[0].split('/').each do |part|
+      if part == ".."
+        return nil if parts.empty?
+        parts.pop
+      elsif part != "."
+        parts << part
+      end
+    end
+    @files + URI.encode_www_form(parts.reject(&.empty?).join("/"))
+  end
+end

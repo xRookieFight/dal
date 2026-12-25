@@ -1,0 +1,335 @@
+import std/html::{HTML}
+
+# What the language bar and the painter know about one language.
+struct Language
+  getter name : String
+  getter color : String
+
+  def initialize(@name : String, @color : String)
+  end
+
+  # The language of a file by its name, nil for what is not code.
+  def self.of(path : String) : Language?
+    file = path.split('/').last.downcase
+    return Language.new("Dockerfile", "#3a7a94") if file == "dockerfile" || file.ends_with?(".dockerfile")
+    return Language.new("Makefile", "#5b7a2e") if file == "makefile" || file.ends_with?(".mk")
+    return Language.new("Ruby", "#a32638") if ["rakefile", "gemfile"].includes?(file)
+    return nil unless file.includes?(".")
+    case file.split('.').last
+    when "iyi"                               then Language.new("İyi", "#1d8a5f")
+    when "eiy"                               then Language.new("İyi template", "#7fb48f")
+    when "cr"                                then Language.new("Crystal", "#3d4852")
+    when "rb", "rake", "gemspec"             then Language.new("Ruby", "#a32638")
+    when "erb"                               then Language.new("ERB", "#c0606e")
+    when "py", "pyi"                         then Language.new("Python", "#3b73a8")
+    when "js", "mjs", "cjs", "jsx"           then Language.new("JavaScript", "#d9b428")
+    when "ts", "mts", "tsx"                  then Language.new("TypeScript", "#3174b8")
+    when "vue"                               then Language.new("Vue", "#46a37a")
+    when "svelte"                            then Language.new("Svelte", "#e0532c")
+    when "rs"                                then Language.new("Rust", "#b5653a")
+    when "go"                                then Language.new("Go", "#2aa3bf")
+    when "zig"                               then Language.new("Zig", "#d98a2b")
+    when "c", "h"                            then Language.new("C", "#6a737d")
+    when "cc", "cpp", "cxx", "hpp", "hh"     then Language.new("C++", "#c84a78")
+    when "cs"                                then Language.new("C#", "#4b8b3b")
+    when "java"                              then Language.new("Java", "#a8661f")
+    when "kt", "kts"                         then Language.new("Kotlin", "#8a5cd6")
+    when "swift"                             then Language.new("Swift", "#e2653b")
+    when "dart"                              then Language.new("Dart", "#1c8fa0")
+    when "scala"                             then Language.new("Scala", "#b83a45")
+    when "php"                               then Language.new("PHP", "#5b629c")
+    when "lua", "luau"                       then Language.new("Lua", "#33418f")
+    when "ex", "exs"                         then Language.new("Elixir", "#6b4a80")
+    when "hs"                                then Language.new("Haskell", "#5e5086")
+    when "sh", "bash", "zsh"                 then Language.new("Shell", "#6fa83c")
+    when "ps1"                               then Language.new("PowerShell", "#2f5a8c")
+    when "sql"                               then Language.new("SQL", "#c98322")
+    when "css", "scss", "less"               then Language.new("CSS", "#6a4fa3")
+    when "html", "htm"                       then Language.new("HTML", "#d6552e")
+    when "xml", "svg", "plist"               then Language.new("XML", "#4f8f9c")
+    when "json", "jsonc"                     then Language.new("JSON", "#8c8a5c")
+    when "yml", "yaml"                       then Language.new("YAML", "#b0433f")
+    when "toml", "ini", "cfg", "mod", "conf" then Language.new("Config", "#8f6a4a")
+    when "md", "markdown"                    then Language.new("Markdown", "#4a7a8c")
+    else                                          nil
+    end
+  end
+end
+
+# How a language is written, as far as coloring goes.
+struct Grammar
+  getter line : Array(String)
+  getter block : Array({String, String})
+  getter quotes : String
+  # Quotes of texts that run over many lines.
+  getter long : Array(String)
+  getter words : Set(String)
+  # A name followed by : or = names a setting.
+  getter keyed : Bool
+  # The language does not care about upper and lower case in its words.
+  getter loud : Bool
+
+  def initialize(@line : Array(String), @block : Array({String, String}), @quotes : String, @long : Array(String), words : String, @keyed : Bool = false, @loud : Bool = false)
+    @words = Set(String).new
+    words.split(' ').each { |word| @words.add(word) }
+  end
+
+  def self.of(name : String) : Grammar?
+    slashes = ["//"]
+    stars = [{"/*", "*/"}]
+    none = [] of String
+    bare = [] of {String, String}
+    case name
+    when "İyi", "Crystal"
+      Grammar.new(["#"], bare, "\"'", ["\"", "`"], "abstract alias and as as? begin break case class def defer do else elsif end ensure enum extend false for forall fun getter if impl import in include inherited is_a? lib loop macro module next nil nil? of or out pointerof private property protected pub raise require rescue return self setter sizeof spawn struct super then trait true type typeof uninitialized union unless until use verbatim when while with yield")
+    when "Ruby", "Elixir"
+      Grammar.new(["#"], [{"=begin", "=end"}], "\"'", ["\"\"\"", "\"", "`"], "alias and after attr_accessor attr_reader attr_writer begin break case class cond def defmacro defmodule defp defstruct do else elsif end ensure extend false fn for if import in include loop module next nil not or private protected quote raise receive redo require rescue retry return self super then true undef unless until use when while with yield")
+    when "Python"
+      Grammar.new(["#"], bare, "\"'", ["\"\"\"", "'''"], "False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try while with yield")
+    when "JavaScript", "TypeScript", "Dart"
+      Grammar.new(slashes, stars, "\"'", ["`", "'''"], "abstract any as async await boolean break case catch class const constructor continue debugger declare default delete do else enum export extends false final finally for from function get if implements import in infer instanceof interface is keyof late let module namespace new never null number object of override private protected public readonly required return satisfies set static string super switch this throw true try type typeof undefined unknown var void while with yield")
+    when "Rust"
+      Grammar.new(slashes, stars, "\"'", ["\""], "as async await bool break char const continue crate dyn else enum extern f32 f64 false fn for i128 i16 i32 i64 i8 if impl in isize let loop match mod move mut pub ref return self Self static str struct super trait true type u128 u16 u32 u64 u8 union unsafe use usize where while")
+    when "Go"
+      Grammar.new(slashes, stars, "\"'", ["`"], "any bool break byte case chan const continue default defer else error fallthrough false float32 float64 for func go goto if import int int16 int32 int64 int8 interface iota map nil package range return rune select string struct switch true type uint uint16 uint32 uint64 uint8 var")
+    when "Zig"
+      Grammar.new(slashes, bare, "\"'", none, "align allowzero and anyframe anytype asm async await bool break catch comptime const continue defer else enum errdefer error export extern false f32 f64 fn for i16 i32 i64 i8 if inline noalias null opaque or orelse packed pub resume return struct suspend switch test threadlocal true try type u16 u32 u64 u8 undefined union unreachable usingnamespace usize var void volatile while")
+    when "C", "C++", "C#", "Java", "Kotlin", "Swift", "Scala"
+      Grammar.new(slashes, stars, "\"'", ["\"\"\""], "abstract actor alignas alignof as assert async auto await base bool boolean break byte case catch char class companion concept const consteval constexpr continue co_await co_return co_yield data default defer delete do double dynamic else enum explicit export extends extension extern false fileprivate final finally fixed float for foreach friend func fun get given goto guard if implements implicit import in indirect infix init inline inner instanceof int int16_t int32_t int64_t int8_t interface internal is lateinit lazy let lock long match mutable mutating namespace native new nil noexcept null nullptr object open operator out override package params private protected protocol public readonly record ref register reinterpret_cast requires return sealed self set short signed size_t sizeof some static static_cast strictfp string struct super suspend switch synchronized template this throw throws trait transient true try type typealias typedef typeid typename typeof uint16_t uint32_t uint64_t uint8_t uint union unsafe unsigned using val var virtual void volatile when where while with yield")
+    when "PHP"
+      Grammar.new(["//", "#"], stars, "\"'", none, "abstract and array as bool break callable case catch class clone const continue declare default do echo else elseif enum extends false final finally float fn for foreach function global if implements include include_once instanceof insteadof int interface match mixed namespace new null or print private protected public readonly require require_once return self static string switch throw trait true try use var void while yield")
+    when "Lua"
+      Grammar.new(["--"], [{"--[[", "]]"}], "\"'", ["`"], "and break continue do else elseif end export false for function goto if in local nil not or repeat return self then true type until while")
+    when "Haskell"
+      Grammar.new(["--"], [{"{-", "-}"}], "\"", none, "case class data default deriving do else foreign if import in infix infixl infixr instance let module newtype of qualified then type where")
+    when "Shell", "Dockerfile", "Makefile", "PowerShell"
+      Grammar.new(["#"], name == "PowerShell" ? [{"<#", "#>"}] : bare, "\"'", ["\"", "'"], "ADD ARG AS CMD COPY ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL ONBUILD RUN SHELL STOPSIGNAL USER VOLUME WORKDIR begin break case catch cd continue declare do done echo elif else elseif end endif esac eval exec exit export false fi finally for foreach function if ifdef ifeq ifndef ifneq in include local param process readonly return select set shift source switch test then throw trap true try unset until while", name == "Makefile")
+    when "SQL"
+      Grammar.new(["--"], stars, "'\"", ["'"], "add all alter and as asc autoincrement begin between bigint blob boolean by cascade case check column commit conflict constraint create cross current_timestamp database datetime default delete desc distinct drop else end exists explain false foreign from full function group having if in index inner insert int integer into is join key left like limit not null numeric offset on or order outer primary real references returning right rollback select serial set table text then timestamp transaction trigger true union unique update using values varchar view when where with", false, true)
+    when "CSS"
+      Grammar.new(slashes, stars, "\"'", none, "auto inherit initial none revert unset important", true)
+    when "JSON"
+      Grammar.new(slashes, stars, "\"", none, "true false null", true)
+    when "YAML"
+      Grammar.new(["#"], bare, "\"'", none, "true false null yes no on off", true)
+    when "Config"
+      Grammar.new(["#", ";"], bare, "\"'", ["\"\"\"", "'''"], "true false module require replace", true)
+    else
+      nil
+    end
+  end
+end
+
+# Turns source code into lines of HTML in which everything is escaped and what matters has a
+# class: k keyword, s text, n number, c comment, t type, f call, a setting or attribute, m marker.
+class Painter
+  @done = [] of String
+  @line = String::Builder.new
+
+  # One entry for each line, as splitting the text at its newlines gives them.
+  def self.lines(path : String, text : String) : Array(String)
+    language = Language.of(path)
+    Painter.new.paint(language ? language.name : "", text)
+  end
+
+  def initialize
+  end
+
+  def paint(name : String, text : String) : Array(String)
+    if ["HTML", "XML", "Vue", "Svelte", "ERB", "İyi template"].includes?(name)
+      markup(text)
+    elsif name == "Markdown"
+      markdown(text)
+    elsif grammar = Grammar.of(name)
+      code(grammar, text)
+    else
+      emit("", text)
+    end
+    @done << @line.to_s
+    @done
+  end
+
+  private def emit(kind : String, text : String) : Nil
+    return if text.empty?
+    text.split('\n').each_with_index do |part, i|
+      if i > 0
+        @done << @line.to_s
+        @line = String::Builder.new
+      end
+      next if part.empty?
+      if kind.empty?
+        @line << HTML.escape(part)
+      else
+        @line << "<i class=" << kind << ">" << HTML.escape(part) << "</i>"
+      end
+    end
+  end
+
+  private def letter?(byte : UInt8) : Bool
+    (byte >= 97_u8 && byte <= 122_u8) || (byte >= 65_u8 && byte <= 90_u8) || byte == 95_u8 || byte >= 128_u8
+  end
+
+  private def quote_of(byte : UInt8) : String
+    byte == 34_u8 ? "\"" : "'"
+  end
+
+  private def digit?(byte : UInt8) : Bool
+    byte >= 48_u8 && byte <= 57_u8
+  end
+
+  private def at?(text : String, at : Int32, what : String) : Bool
+    return false if at + what.bytesize > text.bytesize
+    what.bytesize.times { |i| return false unless text.byte_at(at + i) == what.byte_at(i) }
+    true
+  end
+
+  # Just past the closing quote. A text that may not span lines ends with its line.
+  private def closing(text : String, from : Int32, quote : String, long : Bool) : Int32
+    at = from + quote.bytesize
+    while at < text.bytesize
+      byte = text.byte_at(at)
+      return at if byte == 10_u8 && !long
+      return at + quote.bytesize if at?(text, at, quote)
+      at += byte == 92_u8 ? 2 : 1
+    end
+    text.bytesize
+  end
+
+  private def code(grammar : Grammar, text : String) : Nil
+    at = 0
+    plain = 0
+    while at < text.bytesize
+      byte = text.byte_at(at)
+      before = at > 0 ? text.byte_at(at - 1) : 10_u8
+      stop = at
+      kind = ""
+      if byte > 32_u8 && !letter?(byte) && !digit?(byte)
+        if pair = grammar.block.find { |one| at?(text, at, one[0]) }
+          stop = (text.byte_index(pair[1], at + pair[0].bytesize) || text.bytesize - pair[1].bytesize) + pair[1].bytesize
+          kind = "c"
+        elsif grammar.line.any? { |mark| at?(text, at, mark) } && (byte != 35_u8 || before <= 32_u8 || before == 59_u8 || before == 40_u8)
+          stop = text.byte_index("\n", at) || text.bytesize
+          kind = "c"
+        elsif quote = grammar.long.find { |one| at?(text, at, one) }
+          stop = closing(text, at, quote, true)
+          kind = "s"
+        elsif (byte == 34_u8 || byte == 39_u8) && grammar.quotes.includes?(quote_of(byte))
+          stop = closing(text, at, quote_of(byte), false)
+          # a lone ' is a lifetime in Rust and an apostrophe elsewhere
+          lone = byte == 39_u8 && (letter?(before) || text.byte_at(stop - 1) != 39_u8 || stop - at == 1)
+          stop = lone ? at : stop
+          kind = "s"
+          if grammar.keyed && stop > at
+            rest = stop
+            while rest < text.bytesize && text.byte_at(rest) == 32_u8
+              rest += 1
+            end
+            kind = "a" if rest < text.bytesize && text.byte_at(rest) == 58_u8
+          end
+        elsif (byte == 64_u8 || byte == 36_u8 || byte == 35_u8) && at + 1 < text.bytesize && (letter?(text.byte_at(at + 1)) || digit?(text.byte_at(at + 1)))
+          stop = at + 1
+          while stop < text.bytesize && (letter?(text.byte_at(stop)) || digit?(text.byte_at(stop)))
+            stop += 1
+          end
+          kind = "m"
+        end
+      elsif digit?(byte)
+        stop = at + 1
+        while stop < text.bytesize && (letter?(text.byte_at(stop)) || digit?(text.byte_at(stop)) || (text.byte_at(stop) == 46_u8 && stop + 1 < text.bytesize && digit?(text.byte_at(stop + 1))))
+          stop += 1
+        end
+        kind = "n"
+      elsif letter?(byte)
+        stop = at + 1
+        while stop < text.bytesize && (letter?(text.byte_at(stop)) || digit?(text.byte_at(stop)) || (grammar.keyed && text.byte_at(stop) == 45_u8))
+          stop += 1
+        end
+        word = text[at, stop - at]
+        following = stop < text.bytesize ? text.byte_at(stop) : 10_u8
+        if grammar.words.includes?(grammar.loud ? word.downcase : word) && before != 46_u8 && !(grammar.keyed && following == 58_u8)
+          kind = "k"
+        elsif following == 40_u8
+          kind = "f"
+        elsif grammar.keyed && (following == 58_u8 || following == 61_u8 || at?(text, stop, " =") || at?(text, stop, " :"))
+          kind = "a"
+        elsif byte >= 65_u8 && byte <= 90_u8 && !grammar.keyed
+          kind = "t"
+        end
+      end
+      if kind.empty? || stop <= at
+        at = stop > at ? stop : at + 1
+        next
+      end
+      stop = text.bytesize if stop > text.bytesize
+      emit("", text[plain, at - plain])
+      emit(kind, text[at, stop - at])
+      at = stop
+      plain = stop
+    end
+    emit("", text[plain, text.bytesize - plain])
+  end
+
+  private def markup(text : String) : Nil
+    at = 0
+    while at < text.bytesize
+      open = text.byte_index("<", at) || text.bytesize
+      emit("", text[at, open - at])
+      break if open == text.bytesize
+      if pair = [{"<!--", "-->"}, {"<%", "%>"}].find { |one| at?(text, open, one[0]) }
+        stop = (text.byte_index(pair[1], open) || text.bytesize - pair[1].bytesize) + pair[1].bytesize
+        emit(pair[0] == "<%" ? "m" : "c", text[open, stop - open])
+        at = stop
+        next
+      end
+      at = open + 1
+      while at < text.bytesize && (letter?(text.byte_at(at)) || digit?(text.byte_at(at)) || [33_u8, 45_u8, 47_u8, 58_u8, 63_u8].includes?(text.byte_at(at)))
+        at += 1
+      end
+      emit(at == open + 1 ? "" : "k", text[open, at - open])
+      next if at == open + 1
+      while at < text.bytesize && text.byte_at(at) != 62_u8
+        byte = text.byte_at(at)
+        from = at
+        if byte == 34_u8 || byte == 39_u8
+          at = closing(text, at, quote_of(byte), true)
+          at = text.bytesize if at > text.bytesize
+          emit("s", text[from, at - from])
+        elsif letter?(byte)
+          while at < text.bytesize && (letter?(text.byte_at(at)) || digit?(text.byte_at(at)) || text.byte_at(at) == 45_u8 || text.byte_at(at) == 58_u8)
+            at += 1
+          end
+          emit("a", text[from, at - from])
+        else
+          at += 1
+          emit("", text[from, 1])
+        end
+      end
+      if at < text.bytesize
+        emit("k", ">")
+        at += 1
+      end
+    end
+  end
+
+  private def markdown(text : String) : Nil
+    fenced = false
+    text.split('\n').each_with_index do |line, i|
+      emit("", "\n") if i > 0
+      start = line.lstrip
+      if start.starts_with?("```")
+        fenced = !fenced
+        emit("m", line)
+      elsif fenced
+        emit("s", line)
+      elsif start.starts_with?("#")
+        emit("k", line)
+      elsif start.starts_with?(">")
+        emit("c", line)
+      else
+        line.split('`').each_with_index do |part, k|
+          emit(k % 2 == 1 ? "s" : "", (k > 0 ? "`" : "") + part)
+        end
+      end
+    end
+  end
+end

@@ -18,7 +18,7 @@ COPY --from=compiler /usr/local/bin/dal /usr/local/bin/dal
 COPY --from=compiler /build/web/bin/web /app/bin/web
 COPY --from=compiler /build/web/public /app/public
 RUN mkdir /data && chown 10001:10001 /data
-ENV KURT_ENV=production DAL_HOST=0.0.0.0 DAL_DATA=/data/repos DATABASE_URL=sqlite3:/data/site.sqlite3
+ENV KURT_ENV=production DAL_HOST=0.0.0.0 DAL_DATA=/data/repos KURT_STORAGE=/data/storage DATABASE_URL=sqlite3:/data/site.sqlite3
 USER 10001:10001
 WORKDIR /app
 EXPOSE 8080

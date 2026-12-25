@@ -280,25 +280,21 @@ pub class Repository
   private def part(path : String, a : String?, b : String?, ours : Hash(String, Entry), theirs : Hash(String, Entry)) : Nil | DalError
     old = a ? @objects.folder(a)! : [] of Entry
     new = b ? @objects.folder(b)! : [] of Entry
-    names = {} of String => Entry
-    old.each { |entry| names[entry.name] = entry }
-    new.each do |entry|
-      before = names[entry.name]?
-      next names.delete(entry.name) if entry.same?(before)
-      if entry.folder?
-        beside = before && before.folder? ? before.id : nil
-        names.delete(entry.name) if beside
-        part(path + entry.name + "/", beside, entry.id, ours, theirs)!
-      else
-        theirs[path + entry.name] = entry
-      end
-    end
-    names.each_value do |entry|
-      if entry.folder?
-        part(path + entry.name + "/", entry.id, nil, ours, theirs)!
-      else
-        ours[path + entry.name] = entry
-      end
+    # both are in the order of their names
+    i = 0
+    k = 0
+    while i < old.size || k < new.size
+      before = i < old.size && (k == new.size || old[i].name <= new[k].name) ? old[i] : nil
+      after = k < new.size && (before.nil? || before.name == new[k].name) ? new[k] : nil
+      i += 1 if before
+      k += 1 if after
+      next if before && before.same?(after)
+      name = path + (before || after).as(Entry).name
+      one = before && before.folder? ? before.id : nil
+      two = after && after.folder? ? after.id : nil
+      part(name + "/", one, two, ours, theirs)! if one || two
+      ours[name] = before if before && one.nil?
+      theirs[name] = after if after && two.nil?
     end
     nil
   end

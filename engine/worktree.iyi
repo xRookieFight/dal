@@ -4,7 +4,6 @@ import std/text
 import std/file::{File}
 import std/dir::{Dir}
 import std/parallel
-import std/random::{Random}
 import engine/bytes::{Reader, from_hex, hex?, id?, to_hex, write_text, write_varint}
 import engine/diff::{FileChange, FileDiff, compare_files, diff_all}
 import engine/disk::{Eye, look, replace_file, unsettled_since}
@@ -60,25 +59,26 @@ struct Output
   getter path : String
   getter closed : Closed
   getter type : Int32
-  # Whether something is there that has to be swapped out in one step.
+  # Whether something is there that has to go first.
   getter over : Bool
 
   def initialize(@path : String, @closed : Closed, @type : Int32, @over : Bool)
   end
 end
 
-def write_out(root : String, one : Output, suffix : String) : Seen | DalError
+def write_out(root : String, one : Output) : Seen | DalError
   object = one.closed.open!
   return DalError.new("#{one.path} is a #{kind_name(object.kind)}, not a file") unless object.kind == FILE
   full = "#{root}/#{one.path}"
-  target = one.over ? full + suffix : full
+  # renaming over a file would be one step, but ext4 answers it by writing the data to the disk, and
+  # what was here is known to be in the repository
+  File.delete(full) if one.over
   if one.type == 3
-    File.symlink(object.data, target)
+    File.symlink(object.data, full)
   else
-    File.write(target, object.data)
-    File.chmod(target, 0o755) if one.type == 2
+    File.write(full, object.data)
+    File.chmod(full, 0o755) if one.type == 2
   end
-  File.rename(target, full) if one.over
   info = look(full)
   # gone already means someone else is at work here, and the next scan will notice
   Seen.new(one.path, one.type, info ? info.size : -1_i64, info ? info.time : 0_i64)
@@ -781,7 +781,6 @@ pub class Worktree
   private def write(paths : Array(String), files : Hash(String, Entry)) : Hash(String, Cached) | DalError
     made = [] of Seen
     root = @root
-    suffix = ".dal-" + Random::Secure.hex(6)
     ready = {} of String => Bool
     from = 0
     while from < paths.size
@@ -805,7 +804,7 @@ pub class Worktree
         load += closed.body.bytesize if closed.start < 0
         batch << Output.new(path, closed, files[path].type, !info.nil?)
       end
-      batch.map_parallel { |one| write_out(root, one, suffix) }.each { |seen| made << seen! }
+      batch.map_parallel { |one| write_out(root, one) }.each { |seen| made << seen! }
     end
     # whoever changes one of these from now on gives it a later time than this
     ended = unsettled_since

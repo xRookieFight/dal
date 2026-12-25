@@ -244,9 +244,13 @@ pub def tighten(objects : List(Loose)) : Array(String)
     base = nil.as(Candidate?)
     if size >= 64
       limit = size // 2
+      tried = 0
       window.reverse_each do |candidate|
         other = candidate.object
         next if other.kind != object.kind || candidate.depth >= DEPTH || other.data.bytesize < size // 4
+        # versions of one path are neighbours, so without luck here there is only luck further back
+        break if limit < size // 16 || (best.nil? && tried == 2)
+        tried += 1
         if delta = candidate.index.encode(object.data, limit)
           best = delta
           base = candidate

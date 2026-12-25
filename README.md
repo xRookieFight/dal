@@ -4,7 +4,7 @@ Dal is a version control system written in [İyi](https://github.com/iyilang/iyi
 
 ![The front page of the web host](docs/images/home.png)
 
-Dal has no release yet. The format can still change before 0.1.0, so keep another copy of anything you put in it.
+Dal is young, so keep another copy of anything you put in it.
 
 ## What is different
 
@@ -18,7 +18,17 @@ Read more in [Concepts](docs/concepts.md).
 
 ## Install
 
-You need [İyi 0.22.0](https://github.com/iyilang/iyi) and a native linker. On Linux x86_64 and Apple Silicon, the first line installs the pinned compiler.
+Take the binary for your system from the [latest release](https://github.com/xRookieFight/dal/releases/latest): `dal-linux-amd64`, `dal-linux-arm64` or `dal-darwin-arm64`.
+
+```sh
+curl -fLO https://github.com/xRookieFight/dal/releases/latest/download/dal-linux-amd64
+gh attestation verify dal-linux-amd64 --repo xRookieFight/dal
+install -Dm755 dal-linux-amd64 ~/.local/bin/dal
+```
+
+The second line is optional and checks that the file was built by this repository.
+
+To build it yourself you need [İyi 0.22.0](https://github.com/iyilang/iyi) and a native linker. On Linux x86_64 and Apple Silicon, the first line installs the pinned compiler.
 
 ```sh
 bash scripts/bootstrap.sh "$HOME/.local"
@@ -49,11 +59,11 @@ The host in [web/](web/README.md) serves repositories to the client and shows th
 
 ![A repository on the web host, in Turkish and in dark mode](docs/images/repository-tr.png)
 
-To try it with Docker:
+To try it with Docker, run this in a checkout of the repository. It uses the image `ghcr.io/xrookiefight/dal`, and `--build` makes one from the source instead.
 
 ```sh
 export SESSION_SECRET=$(openssl rand -hex 32)
-docker compose up --build
+docker compose up
 ```
 
 Then open http://localhost:8080.

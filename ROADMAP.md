@@ -1,6 +1,6 @@
 # Roadmap
 
-Dal is approaching its first release (`0.1.0`). The engine, the command line client and the web host in `web/` work together and are tested as one.
+Dal 0.1.0 is the first public preview. The engine, the command line client and the web host in `web/` work together and are tested as one.
 
 ## Known limits today
 

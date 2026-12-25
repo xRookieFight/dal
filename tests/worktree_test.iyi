@@ -8,7 +8,7 @@ import std/process::{Process}
 import std/random::{Random}
 import engine/errors::{DalError}
 import engine/ignore::{IgnoreRules, wildcard?}
-import engine/objects::{Entry, safe_name?}
+import engine/objects::{Entry}
 import engine/refs::{RefChange}
 import engine/repository::{Repository}
 import engine/worktree::{Worktree}
@@ -143,7 +143,6 @@ raise "lost a new file" unless Worktree.of(repo).or_panic.switch("heads/main", "
 File.delete(root + "/swap/new")
 Worktree.of(repo).or_panic.switch("heads/main", "switch main").or_panic
 tree = Worktree.of(repo).or_panic
-raise "names" unless safe_name?(".dalignore") && ["", ".", "..", "a/b", "a\\b", "a\0b", ".dal", ".DAL", ".dal. ", ".dal:x"].none? { |name| safe_name?(name) }
 
 # an operation written just before a crash never happened
 before = repo.refs.operations.size

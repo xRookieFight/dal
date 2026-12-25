@@ -1,7 +1,7 @@
 services:
   web:
     build: .
-    image: dal:local
+    image: ghcr.io/xrookiefight/dal:0.1
     environment:
       # openssl rand -hex 32
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to a random value of at least 32 bytes}

@@ -12,7 +12,7 @@ COPY web web
 RUN cd web && kurt build
 
 FROM docker.io/library/debian:bookworm-slim
-LABEL org.opencontainers.image.source="https://github.com/xRookieFight/dal"
+LABEL org.opencontainers.image.source="https://github.com/xRookieFight/dal" org.opencontainers.image.description="Dal web host and command line client" org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-0 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/dal /usr/local/bin/dal
 COPY --from=compiler /build/web/bin/web /app/bin/web
